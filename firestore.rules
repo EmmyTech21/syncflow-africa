@@ -1,0 +1,30 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAdmin() {
+      return request.auth != null && request.auth.token.email == "admin@syncflowafrica.com";
+    }
+
+    // Public pilot registration & call booking form
+    match /pilot_registrations/{docId} {
+      allow create: if true;
+      allow read, update, delete: if isAdmin();
+    }
+
+    // Multi-tenant client records
+    match /clients/{clientId} {
+      allow read, write: if isAdmin() || (request.auth != null && request.auth.uid == clientId);
+    }
+
+    // Outbound automatic welcome email logs
+    match /email_logs/{docId} {
+      allow read, write: if isAdmin();
+    }
+
+    // Inventory, Warehouses, Suppliers & Order Logs scoped by clientId
+    match /{collectionName}/{docId} {
+      allow read, write: if isAdmin() ||
+        (request.auth != null && resource.data.clientId == request.auth.uid);
+    }
+  }
+}
