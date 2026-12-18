@@ -13,11 +13,17 @@ export default function AuthGate({ role = 'client', onAuthenticated, onBack }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  const handleSubmit = async (e) => {
+const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
     if (password.length < 6) {
       setError('Password must be at least 6 characters.');
+      return;
+    }
+
+    const allowedAdminEmail = (import.meta.env.VITE_ADMIN_EMAIL || 'admin@syncflowafrica.com').toLowerCase();
+    if (isAdmin && email.trim().toLowerCase() !== allowedAdminEmail) {
+      setError('Access denied. This account does not have administrator privileges.');
       return;
     }
 
@@ -34,6 +40,11 @@ export default function AuthGate({ role = 'client', onAuthenticated, onBack }) {
           });
         } else {
           const cred = await signInWithEmailAndPassword(auth, email, password);
+          if (isAdmin && cred.user.email?.toLowerCase() !== allowedAdminEmail) {
+            await auth.signOut();
+            setError('Access denied. Administrator account required.');
+            return;
+          }
           onAuthenticated({
             uid: cred.user.uid,
             email: cred.user.email,
@@ -42,7 +53,6 @@ export default function AuthGate({ role = 'client', onAuthenticated, onBack }) {
           });
         }
       } else {
-        // Real-feeling local auth session when Firebase .env keys aren't added yet
         await new Promise((r) => setTimeout(r, 450));
         const userObj = {
           uid: (isAdmin ? 'admin-' : 'client-') + Date.now(),

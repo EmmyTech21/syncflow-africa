@@ -210,15 +210,13 @@ export default function ClientApp({ onSwitchToAdmin }) {
             </button>
           </nav>
 
-          <div className="flex items-center gap-2.5">
-            {onSwitchToAdmin && (
-              <button
-                onClick={onSwitchToAdmin}
-                className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 hover:border-emerald-500/50 text-xs font-semibold text-slate-300 flex items-center gap-1.5 transition"
-              >
-                <Lock className="w-3.5 h-3.5 text-emerald-400" /> Admin
-              </button>
-            )}
+    <div className="flex items-center gap-2.5">
+            <button
+              onClick={() => setPage('portal')}
+              className="px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 hover:border-emerald-500/50 text-xs font-semibold text-slate-200 transition"
+            >
+              {clientUser ? 'My Portal' : 'Client Login'}
+            </button>
             <button
               onClick={() => {
                 setSubmitted(false);
