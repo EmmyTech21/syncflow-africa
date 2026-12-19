@@ -28,72 +28,33 @@ Let's stop overselling and scale ${brandName}!
  * 2. EmailJS REST API (if VITE_EMAILJS_* keys are set)
  * 3. Instant local log + preview fallback in Demo Mode
  */
-export async function sendClientWelcomeEmail({ brandName, founderName, email, plan }) {
-  const portalUrl = `${window.location.origin}/`;
-  const template = buildWelcomeEmailBody({ brandName, founderName, plan, portalUrl });
-
-  const cloudEndpoint = import.meta.env.VITE_WELCOME_EMAIL_ENDPOINT;
-  const emailJsService = import.meta.env.VITE_EMAILJS_SERVICE_ID;
-  const emailJsTemplate = import.meta.env.VITE_EMAILJS_TEMPLATE_ID;
-  const emailJsKey = import.meta.env.VITE_EMAILJS_PUBLIC_KEY;
-
-  let deliveryMode = 'simulated';
-
-  if (cloudEndpoint) {
-    try {
-      const res = await fetch(cloudEndpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          to: email,
-          brandName,
-          founderName,
-          plan,
-          portalUrl,
-          subject: template.subject,
-          text: template.body,
-        }),
-      });
-      if (res.ok) deliveryMode = 'cloud_function';
-    } catch (err) {
-      console.warn('Cloud function email error, falling back:', err);
-    }
-  } else if (emailJsService && emailJsTemplate && emailJsKey) {
-    try {
-      const res = await fetch('https://api.emailjs.com/api/v1.0/email/send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          service_id: emailJsService,
-          template_id: emailJsTemplate,
-          user_id: emailJsKey,
-          template_params: {
-            to_email: email,
-            to_name: founderName,
-            brand_name: brandName,
-            plan_name: plan,
-            portal_url: portalUrl,
-            message: template.body,
-          },
-        }),
-      });
-      if (res.ok) deliveryMode = 'emailjs';
-    } catch (err) {
-      console.warn('EmailJS error, falling back:', err);
-    }
+export async function sendWelcomeEmail({ to_email, to_name, brand_name, plan_name, portal_url }) {
+  const endpoint = import.meta.env.VITE_WELCOME_EMAIL_ENDPOINT;
+  if (!endpoint) {
+    console.warn("VITE_WELCOME_EMAIL_ENDPOINT is not set.");
+    return { ok: false, simulated: true };
   }
 
-  return {
-    id: 'mail-' + Date.now(),
-    to: email,
-    brandName,
-    founderName,
-    plan,
-    subject: template.subject,
-    body: template.body,
-    deliveryMode,
-    sentAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + ' WAT',
-  };
+  const res = await fetch(endpoint, {
+    method: "POST",
+    redirect: "follow",
+    headers: {
+      "Content-Type": "text/plain;charset=utf-8",
+    },
+    body: JSON.stringify({
+      to_email,
+      to_name,
+      brand_name,
+      plan_name,
+      portal_url: portal_url || window.location.origin,
+    }),
+  });
+
+  const data = await res.json();
+  if (data.status !== "sent") {
+    throw new Error(data.message || "Google Apps Script failed to send email.");
+  }
+  return { ok: true, data };
 }
 
 /**
