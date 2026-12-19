@@ -28,34 +28,50 @@ Let's stop overselling and scale ${brandName}!
  * 2. EmailJS REST API (if VITE_EMAILJS_* keys are set)
  * 3. Instant local log + preview fallback in Demo Mode
  */
-export async function sendWelcomeEmail({ to_email, to_name, brand_name, plan_name, portal_url }) {
+export async function sendClientWelcomeEmail(params = {}) {
+  const to_email = params.toEmail || params.email || params.to_email;
+  const to_name = params.founderName || params.founder || params.to_name || 'Founder';
+  const brand_name = params.brandName || params.name || params.brand_name || 'Your Brand';
+  const plan_name = params.plan || params.plan_name || '14-Day Free Pilot';
+  const portal_url = params.portalUrl || params.portal_url || window.location.origin;
+
+  const { subject, body } = buildWelcomeEmailBody({
+    brandName: brand_name,
+    founderName: to_name,
+    plan: plan_name,
+    portalUrl: portal_url,
+  });
+
   const endpoint = import.meta.env.VITE_WELCOME_EMAIL_ENDPOINT;
   if (!endpoint) {
-    console.warn("VITE_WELCOME_EMAIL_ENDPOINT is not set.");
-    return { ok: false, simulated: true };
+    console.warn('VITE_WELCOME_EMAIL_ENDPOINT is not set.');
+    return { ok: false, status: 'simulated', simulated: true, provider: 'Demo Mode', subject, body };
   }
 
   const res = await fetch(endpoint, {
-    method: "POST",
-    redirect: "follow",
+    method: 'POST',
+    redirect: 'follow',
     headers: {
-      "Content-Type": "text/plain;charset=utf-8",
+      'Content-Type': 'text/plain;charset=utf-8',
     },
     body: JSON.stringify({
       to_email,
       to_name,
       brand_name,
       plan_name,
-      portal_url: portal_url || window.location.origin,
+      portal_url,
     }),
   });
 
   const data = await res.json();
-  if (data.status !== "sent") {
-    throw new Error(data.message || "Google Apps Script failed to send email.");
+  if (data.status !== 'sent') {
+    throw new Error(data.message || 'Google Apps Script failed to send email.');
   }
-  return { ok: true, data };
+
+  return { ok: true, status: 'sent', provider: 'Google Apps Script', subject, body, data };
 }
+
+export const sendWelcomeEmail = sendClientWelcomeEmail;
 
 /**
  * Generates a real Google Calendar event URL (converts WAT UTC+1 to UTC)
