@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import PasteAndSyncBar from './components/PasteAndSyncBar';
 import {
   Zap,
   Sparkles,
@@ -110,6 +111,7 @@ export default function ClientApp({ onSwitchToAdmin }) {
   const [portalItems, setPortalItems] = useState(
     INITIAL_INVENTORY.filter((i) => i.clientId === 'client-nzuridrip')
   );
+  const [portalNotice, setPortalNotice] = useState(null); // { type: 'success' | 'error', text: string }
   const [showAddProduct, setShowAddProduct] = useState(false);
   const [aiDraft, setAiDraft] = useState({ open: false, loading: false, text: '', copied: false });
 
@@ -184,6 +186,138 @@ export default function ClientApp({ onSwitchToAdmin }) {
     setAiDraft({ open: true, loading: false, text: res.text, copied: false });
   };
 
+  // Save sales tagged by channel + WAT date (feeds the 8 PM daily summary email)
+  const recordOrderLog = async ({ channel, customerName, items, totalAmount, note, source }) => {
+    const entry = {
+      clientId: clientUser?.uid || 'client-nzuridrip',
+      brandName: portalBrand,
+      channel: channel || 'WhatsApp',
+      customerName: customerName || 'Walk-in Customer',
+      items,
+      totalQty: items.reduce((sum, it) => sum + (Number(it.qty) || 0), 0),
+      totalAmount: Number(totalAmount) || 0,
+      note: note || '',
+      source,
+      dateISO: new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Lagos' }),
+      createdAt: new Date().toISOString(),
+    };
+
+    try {
+      const existing = JSON.parse(localStorage.getItem('sf_order_logs') || '[]');
+      localStorage.setItem(
+        'sf_order_logs',
+        JSON.stringify([{ id: 'ord-' + Date.now(), ...entry }, ...existing])
+      );
+    } catch {}
+
+    if (isFirebaseConfigured && db) {
+      await addDoc(collection(db, 'order_logs'), {
+        ...entry,
+        serverCreatedAt: serverTimestamp(),
+      }).catch((err) => console.warn('Could not save order log:', err?.message || err));
+    }
+  };
+
+  // Handler for <PasteAndSyncBar /> confirmation
+  const handleConfirmAiSale = async (sale) => {
+    const rawItems = Array.isArray(sale?.items) ? sale.items : [];
+    const matched = [];
+    const unmatched = [];
+
+    for (const item of rawItems) {
+      if (!item || item.sku === 'UNMATCHED') {
+        if (item) unmatched.push(item.name || item.sku || 'Unknown item');
+        continue;
+      }
+
+      const qty = Math.max(1, Number(item.qty) || 1);
+      const skuLower = (item.sku || '').trim().toLowerCase();
+      const target = portalItems.find(
+        (p) =>
+          (item.productId && p.id === item.productId) ||
+          (skuLower && p.sku && p.sku.trim().toLowerCase() === skuLower)
+      );
+
+      if (target) {
+        matched.push({
+          productId: target.id,
+          sku: target.sku,
+          name: target.name,
+          qty,
+          unitPrice: Number(item.unitPrice) || Number(target.price) || 0,
+        });
+      } else {
+        unmatched.push(item.name || item.sku || 'Unknown item');
+      }
+    }
+
+    if (matched.length === 0) {
+      setPortalNotice({
+        type: 'error',
+        text: 'No items matched your catalog SKUs. Check the SKU names or log the sale manually below.',
+      });
+      return;
+    }
+
+    // Aggregate quantities per productId so duplicate lines in one DM both deduct
+    const qtyById = matched.reduce((acc, it) => {
+      acc[it.productId] = (acc[it.productId] || 0) + it.qty;
+      return acc;
+    }, {});
+
+    setPortalItems((prev) =>
+      prev.map((p) => (qtyById[p.id] ? { ...p, stock: Math.max(0, p.stock - qtyById[p.id]) } : p))
+    );
+
+    const totalQty = matched.reduce((sum, it) => sum + it.qty, 0);
+    const totalAmount = matched.reduce((sum, it) => sum + it.unitPrice * it.qty, 0);
+
+    await recordOrderLog({
+      channel: sale?.channel || 'WhatsApp',
+      customerName: sale?.customerName || 'Walk-in Customer',
+      items: matched,
+      totalAmount,
+      note: sale?.note || '',
+      source: 'ai_paste_sync',
+    });
+
+    setPortalNotice({
+      type: 'success',
+      text: `Synced ${totalQty} unit${totalQty === 1 ? '' : 's'} from ${sale?.channel || 'WhatsApp'}${
+        unmatched.length ? ` (skipped unmatched: ${unmatched.join(', ')})` : ''
+      }.`,
+    });
+  };
+
+  // Handler for the manual "-1" button on each product card
+  const handleLogManualSale = async (item, channel = 'WhatsApp') => {
+    setPortalItems((prev) =>
+      prev.map((p) => (p.id === item.id ? { ...p, stock: Math.max(0, p.stock - 1) } : p))
+    );
+
+    await recordOrderLog({
+      channel,
+      customerName: 'Manual Log',
+      items: [
+        {
+          productId: item.id,
+          sku: item.sku,
+          name: item.name,
+          qty: 1,
+          unitPrice: Number(item.price) || 0,
+        },
+      ],
+      totalAmount: Number(item.price) || 0,
+      note: '',
+      source: 'manual_button',
+    });
+
+    setPortalNotice({
+      type: 'success',
+      text: `Logged 1× ${item.name} (${channel}).`,
+    });
+  };
+
   const filteredPortalItems = portalItems.filter((i) => portalWh === 'ALL' || i.warehouseId === portalWh);
 
   return (
@@ -210,7 +344,7 @@ export default function ClientApp({ onSwitchToAdmin }) {
             </button>
           </nav>
 
-    <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5">
             <button
               onClick={() => setPage('portal')}
               className="px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 hover:border-emerald-500/50 text-xs font-semibold text-slate-200 transition"
@@ -713,6 +847,28 @@ export default function ClientApp({ onSwitchToAdmin }) {
               </div>
             </div>
 
+            {portalNotice && (
+              <div
+                className={`px-4 py-3 rounded-xl border text-xs font-semibold flex items-center justify-between gap-3 ${
+                  portalNotice.type === 'error'
+                    ? 'bg-rose-500/10 border-rose-500/40 text-rose-300'
+                    : 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300'
+                }`}
+              >
+                <span>{portalNotice.text}</span>
+                <button type="button" onClick={() => setPortalNotice(null)} className="opacity-70 hover:opacity-100">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            {/* AI Paste & Sync Bar */}
+            <PasteAndSyncBar
+              inventory={portalItems}
+              plan={clientUser?.plan || '14-Day Free Pilot'}
+              onConfirmSale={handleConfirmAiSale}
+            />
+
             {/* Warehouse filter */}
             <div className="flex flex-wrap gap-2">
               <button
@@ -767,11 +923,7 @@ export default function ClientApp({ onSwitchToAdmin }) {
                     </div>
                     <div className="flex flex-wrap gap-2">
                       <button
-                        onClick={() =>
-                          setPortalItems((prev) =>
-                            prev.map((p) => (p.id === item.id ? { ...p, stock: Math.max(0, p.stock - 1) } : p))
-                          )
-                        }
+                        onClick={() => handleLogManualSale(item, 'WhatsApp')}
                         className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white transition"
                       >
                         Log WhatsApp Sale (-1)
