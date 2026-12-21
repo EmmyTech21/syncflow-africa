@@ -1,33 +1,26 @@
 /**
- * SyncFlow Africa — Automatic Welcome Email & Calendar Invite Utilities
+ * Stokva — Automatic Welcome Email & Calendar Invite Utilities
  */
 
 export function buildWelcomeEmailBody({ brandName, founderName, plan, portalUrl }) {
   return {
-    subject: `Welcome to SyncFlow Africa — Your ${brandName} Workspace is Live!`,
+    subject: `Welcome to Stokva — Your ${brandName} Workspace is Live!`,
     body: `Hi ${founderName || 'Founder'},
 
-Welcome to SyncFlow Africa! Your multi-channel inventory workspace for ${brandName} (${plan}) is now officially connected and ready.
+Welcome to Stokva! Your multi-channel inventory workspace for ${brandName} (${plan}) is now officially connected and ready.
 
 Here is how to get started in 2 minutes:
 1. Log in to your Client Portal: ${portalUrl}
 2. Review your warehouses and live SKU stock counts.
-3. Log WhatsApp & Instagram sales in 1 click—or let Shopify orders deduct automatically.
+3. Paste WhatsApp or Instagram DM orders with AI Paste & Sync—or connect your website orders.
 
-Need help uploading your full catalog or connecting your Shopify webhook? Simply reply to this email or message your onboarding specialist on WhatsApp.
+Need help uploading your full catalog or connecting your store? Simply reply to this email or message your onboarding specialist on WhatsApp.
 
 Let's stop overselling and scale ${brandName}!
-— The SyncFlow Africa Team`,
+— The Stokva Team`,
   };
 }
 
-/**
- * Automatically dispatches a welcome email when a client is connected/approved.
- * Priority:
- * 1. Deployed Firebase Cloud Function endpoint (VITE_WELCOME_EMAIL_ENDPOINT)
- * 2. EmailJS REST API (if VITE_EMAILJS_* keys are set)
- * 3. Instant local log + preview fallback in Demo Mode
- */
 export async function sendClientWelcomeEmail(params = {}) {
   const to_email = params.toEmail || params.email || params.to_email;
   const to_name = params.founderName || params.founder || params.to_name || 'Founder';
@@ -90,9 +83,9 @@ export function buildGoogleCalendarUrl({ dateISO, timeSlot, brandName, founderNa
   const end = new Date(start.getTime() + 30 * 60 * 1000);
 
   const fmt = (d) => d.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
-  const title = encodeURIComponent(`SyncFlow Africa Onboarding — ${brandName}`);
+  const title = encodeURIComponent(`Stokva Onboarding — ${brandName}`);
   const details = encodeURIComponent(
-    `30-minute live inventory sync onboarding call for ${brandName} (${founderName}).\nPlan: ${plan}\nWe will upload your first 20 SKUs and connect Shopify + WhatsApp.`
+    `30-minute live inventory sync onboarding call for ${brandName} (${founderName}).\nPlan: ${plan}\nWe will upload your first 20 SKUs and connect your sales channels.`
   );
   const location = encodeURIComponent('Google Meet / WhatsApp Video');
 
@@ -118,13 +111,13 @@ export function downloadICSInvite({ dateISO, timeSlot, brandName, founderName, p
   const ics = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
-    'PRODID:-//SyncFlow Africa//Onboarding//EN',
+    'PRODID:-//Stokva//Onboarding//EN',
     'BEGIN:VEVENT',
-    `UID:syncflow-${Date.now()}@syncflowafrica.com`,
+    `UID:stokva-${Date.now()}@onboarding`,
     `DTSTAMP:${fmt(new Date())}`,
     `DTSTART:${fmt(start)}`,
     `DTEND:${fmt(end)}`,
-    `SUMMARY:SyncFlow Africa Onboarding — ${brandName}`,
+    `SUMMARY:Stokva Onboarding — ${brandName}`,
     `DESCRIPTION:Live onboarding call for ${brandName} (${founderName}) on ${plan}.`,
     'LOCATION:Google Meet / WhatsApp Video',
     'END:VEVENT',
@@ -135,7 +128,7 @@ export function downloadICSInvite({ dateISO, timeSlot, brandName, founderName, p
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `syncflow-onboarding-${brandName.toLowerCase().replace(/\s+/g, '-')}.ics`;
+  a.download = `stokva-onboarding-${brandName.toLowerCase().replace(/\s+/g, '-')}.ics`;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);

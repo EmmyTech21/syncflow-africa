@@ -325,11 +325,11 @@ export default function ClientApp({ onSwitchToAdmin }) {
       {/* Top Navbar */}
       <header className="sticky top-0 z-40 backdrop-blur-md bg-slate-950/85 border-b border-slate-800/80">
         <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between">
-          <button onClick={() => setPage('home')} className="flex items-center gap-2.5 group">
+         <button onClick={() => setPage('home')} className="flex items-center gap-2.5 group">
             <div className="w-8 h-8 rounded-lg bg-emerald-500 flex items-center justify-center font-extrabold text-slate-950 text-sm group-hover:scale-105 transition">
-              SF
+              SV
             </div>
-            <span className="font-extrabold text-white tracking-tight">SyncFlow Africa</span>
+            <span className="font-extrabold text-white tracking-tight">Stokva</span>
           </button>
 
           <nav className="hidden md:flex items-center gap-6 text-sm text-slate-300">
@@ -380,9 +380,9 @@ export default function ClientApp({ onSwitchToAdmin }) {
               <h1 className="text-4xl md:text-5xl font-extrabold text-white leading-tight">
                 Stop Overselling Between <span className="text-emerald-400">WhatsApp, Instagram</span> & Your Website.
               </h1>
-              <p className="text-slate-400 text-base md:text-lg leading-relaxed">
-                When a customer buys your last Large hoodie on Shopify while your sales rep sells the same piece on WhatsApp, you lose trust and issue refunds. SyncFlow connects every channel to one live inventory brain.
-              </p>
+             <p className="text-slate-400 text-base md:text-lg leading-relaxed">
+             Whether you sell via WhatsApp, Instagram DMs, bank transfers, Shopify, or a custom website, Stokva keeps every order synced to one live stock brain—with AI Paste &amp; Sync, low-stock supplier restock drafts, and done-for-you setup.
+           </p>
               <div className="flex flex-wrap gap-3">
                 <button
                   onClick={() => {

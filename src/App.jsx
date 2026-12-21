@@ -429,7 +429,7 @@ export default function AdminApp({ onSwitchToClient }) {
               SF
             </div>
             <div>
-              <h1 className="font-bold text-white leading-tight">SyncFlow Africa</h1>
+              <h1 className="font-bold text-white leading-tight">Stokva</h1>
               <span className="text-[11px] font-medium text-emerald-400">SaaS Admin Console</span>
             </div>
           </div>
