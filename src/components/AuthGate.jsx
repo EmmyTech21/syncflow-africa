@@ -1,28 +1,75 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Lock, Mail, Eye, EyeOff, ArrowRight, ShieldCheck, Store, Sparkles } from 'lucide-react';
-import { signInWithEmailAndPassword, createUserWithEmailAndPassword } from 'firebase/auth';
+import {
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  sendPasswordResetEmail,
+} from 'firebase/auth';
 import { auth, isFirebaseConfigured } from '../firebase';
 
 export default function AuthGate({ role = 'client', onAuthenticated, onBack }) {
   const isAdmin = role === 'admin';
   const [mode, setMode] = useState('login'); // 'login' | 'signup'
-  const [email, setEmail] = useState(isAdmin ? 'admin@syncflowafrica.com' : 'founder@nzuridrip.com');
+  const [email, setEmail] = useState(() => {
+    if (isAdmin) return import.meta.env.VITE_ADMIN_EMAIL || 'admin@syncflowafrica.com';
+    return new URLSearchParams(window.location.search).get('email') || '';
+  });
   const [password, setPassword] = useState('');
   const [brandName, setBrandName] = useState('');
   const [showPass, setShowPass] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [resetLoading, setResetLoading] = useState(false);
   const [error, setError] = useState('');
+  const [resetMessage, setResetMessage] = useState('');
 
-const handleSubmit = async (e) => {
+  useEffect(() => {
+    if (isAdmin) return;
+    const prefill = new URLSearchParams(window.location.search).get('email');
+    if (prefill) setEmail(prefill);
+  }, [isAdmin]);
+
+  const handleSetPasswordLink = async () => {
+    setError('');
+    setResetMessage('');
+    const cleanEmail = email.trim();
+
+    if (!cleanEmail) {
+      setError('Enter your approved email address first.');
+      return;
+    }
+    if (!isFirebaseConfigured || !auth) {
+      setError('Firebase Auth is not configured.');
+      return;
+    }
+
+    setResetLoading(true);
+    try {
+      await sendPasswordResetEmail(auth, cleanEmail);
+      setResetMessage(
+        `If an approved account exists for ${cleanEmail}, check your inbox (and Spam) for your password setup link.`
+      );
+    } catch (err) {
+      setError(err?.message?.replace('Firebase:', '').trim() || 'Could not send setup link.');
+    } finally {
+      setResetLoading(false);
+    }
+  };
+
+  const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
+    setResetMessage('');
+    const cleanEmail = email.trim();
+
     if (password.length < 6) {
       setError('Password must be at least 6 characters.');
       return;
     }
 
-    const allowedAdminEmail = (import.meta.env.VITE_ADMIN_EMAIL || 'admin@syncflowafrica.com').toLowerCase();
-    if (isAdmin && email.trim().toLowerCase() !== allowedAdminEmail) {
+    const allowedAdminEmail = (
+      import.meta.env.VITE_ADMIN_EMAIL || 'admin@syncflowafrica.com'
+    ).toLowerCase();
+    if (isAdmin && cleanEmail.toLowerCase() !== allowedAdminEmail) {
       setError('Access denied. This account does not have administrator privileges.');
       return;
     }
@@ -31,15 +78,15 @@ const handleSubmit = async (e) => {
     try {
       if (isFirebaseConfigured && auth) {
         if (mode === 'signup' && !isAdmin) {
-          const cred = await createUserWithEmailAndPassword(auth, email, password);
+          const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
           onAuthenticated({
             uid: cred.user.uid,
             email: cred.user.email,
-            brandName: brandName || email.split('@')[0],
+            brandName: brandName.trim() || cleanEmail.split('@')[0],
             role,
           });
         } else {
-          const cred = await signInWithEmailAndPassword(auth, email, password);
+          const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
           if (isAdmin && cred.user.email?.toLowerCase() !== allowedAdminEmail) {
             await auth.signOut();
             setError('Access denied. Administrator account required.');
@@ -48,7 +95,7 @@ const handleSubmit = async (e) => {
           onAuthenticated({
             uid: cred.user.uid,
             email: cred.user.email,
-            brandName: brandName || 'NZURIDRIP Streetwear',
+            brandName: brandName.trim() || '',
             role,
           });
         }
@@ -56,15 +103,18 @@ const handleSubmit = async (e) => {
         await new Promise((r) => setTimeout(r, 450));
         const userObj = {
           uid: (isAdmin ? 'admin-' : 'client-') + Date.now(),
-          email,
-          brandName: isAdmin ? 'SyncFlow Admin' : brandName || 'NZURIDRIP Streetwear',
+          email: cleanEmail,
+          brandName: isAdmin ? 'Stokva Admin' : brandName.trim() || 'Your Workspace',
           role,
         };
         localStorage.setItem(`sf_auth_${role}`, JSON.stringify(userObj));
         onAuthenticated(userObj);
       }
     } catch (err) {
-      setError(err?.message?.replace('Firebase:', '').trim() || 'Authentication failed. Check credentials.');
+      setError(
+        err?.message?.replace('Firebase:', '').trim() ||
+          'Authentication failed. Check credentials.'
+      );
     } finally {
       setLoading(false);
     }
@@ -83,10 +133,14 @@ const handleSubmit = async (e) => {
             </div>
             <div>
               <h2 className="text-xl font-extrabold text-white">
-                {isAdmin ? 'Admin Console Login' : mode === 'login' ? 'Client Portal Login' : 'Create Client Account'}
+                {isAdmin
+                  ? 'Admin Console Login'
+                  : mode === 'login'
+                  ? 'Client Portal Login'
+                  : 'Create Client Account'}
               </h2>
               <p className="text-xs text-slate-400">
-                {isAdmin ? 'SyncFlow Africa SaaS Management' : 'Access your live multi-channel inventory'}
+                {isAdmin ? 'Stokva SaaS Management' : 'Access your live multi-channel inventory'}
               </p>
             </div>
           </div>
@@ -103,6 +157,12 @@ const handleSubmit = async (e) => {
         {error && (
           <div className="mb-4 p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-300">
             {error}
+          </div>
+        )}
+
+        {resetMessage && (
+          <div className="mb-4 p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-xs text-emerald-300">
+            {resetMessage}
           </div>
         )}
 
@@ -159,7 +219,7 @@ const handleSubmit = async (e) => {
 
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || resetLoading}
             className="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 transition shadow-lg shadow-emerald-500/20"
           >
             {loading
@@ -171,13 +231,32 @@ const handleSubmit = async (e) => {
               : 'Create Account & Enter Portal'}
             <ArrowRight className="w-4 h-4" />
           </button>
+
+          {!isAdmin && mode === 'login' && (
+            <div className="pt-1 text-center">
+              <button
+                type="button"
+                onClick={handleSetPasswordLink}
+                disabled={loading || resetLoading}
+                className="text-xs font-semibold text-emerald-400 hover:text-emerald-300 hover:underline disabled:opacity-50 transition"
+              >
+                {resetLoading
+                  ? 'Sending setup link...'
+                  : 'First time logging in or forgot password? Email me a setup link'}
+              </button>
+            </div>
+          )}
         </form>
 
         <div className="mt-5 pt-4 border-t border-slate-800 flex items-center justify-between text-xs">
           {!isAdmin ? (
             <button
               type="button"
-              onClick={() => setMode(mode === 'login' ? 'signup' : 'login')}
+              onClick={() => {
+                setError('');
+                setResetMessage('');
+                setMode(mode === 'login' ? 'signup' : 'login');
+              }}
               className="text-emerald-400 hover:text-emerald-300 font-semibold"
             >
               {mode === 'login' ? 'New merchant? Create account' : 'Already have an account? Sign in'}

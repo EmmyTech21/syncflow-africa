@@ -54,6 +54,13 @@ const MILESTONE_LABELS = [
   { key: 'firstLiveSync', label: 'First Live Sync' },
 ];
 
+const MRR_BY_PLAN = { Pilot: 0, Starter: 15000, Growth: 40000 };
+const PLAN_LABEL_BY_SHORT = {
+  Pilot: '14-Day Free Pilot',
+  Starter: 'Starter Plan',
+  Growth: 'Growth Plan',
+};
+
 function usePersistentState(key, initialValue) {
   const [state, setState] = useState(() => {
     try {
@@ -83,8 +90,18 @@ export default function AdminApp({ onSwitchToClient }) {
 
   useEffect(() => {
     if (!isFirebaseConfigured || !auth) return;
+    const allowedAdminEmail = (
+      import.meta.env.VITE_ADMIN_EMAIL || 'admin@syncflowafrica.com'
+    )
+      .trim()
+      .toLowerCase();
+
     return onAuthStateChanged(auth, (u) => {
-      if (u) setAdminUser({ uid: u.uid, email: u.email, role: 'admin' });
+      if (u && (u.email || '').toLowerCase() === allowedAdminEmail) {
+        setAdminUser({ uid: u.uid, email: u.email, role: 'admin' });
+      } else {
+        setAdminUser(null);
+      }
     });
   }, []);
 
@@ -106,7 +123,8 @@ export default function AdminApp({ onSwitchToClient }) {
   const [selectedClientId, setSelectedClientId] = useState(INITIAL_CLIENTS[0].id);
   const [selectedWarehouseId, setSelectedWarehouseId] = useState('ALL');
   const [searchQuery, setSearchQuery] = useState('');
-  const [toast, setToast] = useState(null);
+  const [toast, setToast] = useState(null); // { type: 'success' | 'error', text: string }
+  const [busyKey, setBusyKey] = useState(null);
   const [previewEmail, setPreviewEmail] = useState(null);
 
   // Modals
@@ -117,7 +135,14 @@ export default function AdminApp({ onSwitchToClient }) {
   const [showAddSupplier, setShowAddSupplier] = useState(false);
 
   // AI Modal
-  const [aiModal, setAiModal] = useState({ open: false, loading: false, text: '', item: null, supplier: null, copied: false });
+  const [aiModal, setAiModal] = useState({
+    open: false,
+    loading: false,
+    text: '',
+    item: null,
+    supplier: null,
+    copied: false,
+  });
 
   // Webhook Simulator State
   const [simChannel, setSimChannel] = useState('Shopify');
@@ -127,14 +152,26 @@ export default function AdminApp({ onSwitchToClient }) {
   const [simRunning, setSimRunning] = useState(false);
 
   // Form states
-  const [newClient, setNewClient] = useState({ brandName: '', founderName: '', email: '', whatsapp: '', plan: 'Pilot' });
+  const [newClient, setNewClient] = useState({
+    brandName: '',
+    founderName: '',
+    email: '',
+    whatsapp: '',
+    plan: 'Pilot',
+  });
   const [newWarehouse, setNewWarehouse] = useState({ name: '', location: '' });
   const [transferData, setTransferData] = useState({ skuId: '', toWarehouseId: '', qty: 2 });
-  const [newSupplier, setNewSupplier] = useState({ name: '', contact: '', whatsapp: '', leadTime: '3-5 days', category: '' });
+  const [newSupplier, setNewSupplier] = useState({
+    name: '',
+    contact: '',
+    whatsapp: '',
+    leadTime: '3-5 days',
+    category: '',
+  });
 
-  const showToast = (msg) => {
-    setToast(msg);
-    setTimeout(() => setToast(null), 4500);
+  const showToast = (text, type = 'success') => {
+    setToast({ text, type });
+    setTimeout(() => setToast(null), 5000);
   };
 
   // Live Firestore sync when .env keys are present
@@ -207,16 +244,117 @@ export default function AdminApp({ onSwitchToClient }) {
     return Math.round((done / MILESTONE_LABELS.length) * 100);
   };
 
-  const dispatchWelcomeEmail = async ({ brandName, founderName, email, plan }) => {
-    const mailRecord = await sendClientWelcomeEmail({ brandName, founderName, email, plan });
-    setEmailLogs((prev) => [mailRecord, ...prev]);
+  // Calls /api/invite-client to create Firebase Auth user, upsert clients/{uid}, & mint password setup link
+  const inviteClientAccount = async ({ email, founderName, brandName, plan }) => {
+    if (!isFirebaseConfigured) return null;
+    if (!auth?.currentUser) {
+      throw new Error('Sign in as Admin with Firebase Auth first.');
+    }
+
+    const idToken = await auth.currentUser.getIdToken();
+    const inviteRes = await fetch('/api/invite-client', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        email: String(email || '').trim().toLowerCase(),
+        founderName: founderName || 'Founder',
+        brandName: brandName || 'Your Brand',
+        plan: plan || '14-Day Free Pilot',
+        portalUrl: window.location.origin,
+      }),
+    });
+
+    const contentType = inviteRes.headers.get('content-type') || '';
+    const inviteData = contentType.includes('application/json')
+      ? await inviteRes.json()
+      : {
+          error: `Unexpected server response (${inviteRes.status}). Check vercel.json rewrites and Vercel API logs.`,
+        };
+
+    if (!inviteRes.ok) {
+      throw new Error(inviteData.error || 'Could not create merchant login.');
+    }
+
+    return inviteData; // { uid, isNewUser, setPasswordUrl, portalUrl }
+  };
+
+  const dispatchWelcomeEmail = async ({
+    brandName,
+    founderName,
+    email,
+    plan,
+    portalUrl,
+    setPasswordUrl,
+  }) => {
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const planLabel = PLAN_LABEL_BY_SHORT[plan] || plan || '14-Day Free Pilot';
+
+    const mailResult = await sendClientWelcomeEmail({
+      toEmail: cleanEmail,
+      founderName,
+      brandName,
+      plan: planLabel,
+      portalUrl: portalUrl || window.location.origin,
+      setPasswordUrl: setPasswordUrl || '',
+    });
+
+    const logEntry = {
+      id: 'mail-' + Date.now(),
+      to: cleanEmail,
+      subject: mailResult.subject,
+      body: mailResult.body,
+      provider: mailResult.provider || 'Google Apps Script',
+      status: mailResult.status || 'sent',
+      sentAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + ' WAT',
+      createdAt: new Date().toISOString(),
+    };
+
+    setEmailLogs((prev) => [logEntry, ...prev]);
     if (isFirebaseConfigured && db) {
       await addDoc(collection(db, 'email_logs'), {
-        ...mailRecord,
+        ...logEntry,
         serverSentAt: serverTimestamp(),
       }).catch(() => {});
     }
-    showToast(`Automatic welcome email dispatched to ${email}`);
+
+    showToast(
+      mailResult.simulated
+        ? `Simulated welcome email preview saved for ${cleanEmail}`
+        : setPasswordUrl
+        ? `Account ready & password-setup welcome email sent to ${cleanEmail}`
+        : `Welcome email sent to ${cleanEmail}`
+    );
+    return mailResult;
+  };
+
+  const handleResendWelcome = async (client) => {
+    if (busyKey) return;
+    setBusyKey(client.id);
+    try {
+      const planLabel = PLAN_LABEL_BY_SHORT[client.plan] || client.plan || '14-Day Free Pilot';
+      const inviteData = await inviteClientAccount({
+        email: client.email,
+        founderName: client.founderName,
+        brandName: client.brandName,
+        plan: planLabel,
+      });
+
+      await dispatchWelcomeEmail({
+        brandName: client.brandName,
+        founderName: client.founderName,
+        email: client.email,
+        plan: planLabel,
+        portalUrl: inviteData?.portalUrl,
+        setPasswordUrl: inviteData?.setPasswordUrl,
+      });
+    } catch (err) {
+      showToast(err?.message || 'Could not resend welcome email.', 'error');
+    } finally {
+      setBusyKey(null);
+    }
   };
 
   const toggleMilestone = async (clientId, key) => {
@@ -234,87 +372,171 @@ export default function AdminApp({ onSwitchToClient }) {
 
   const handleAddClient = async (e) => {
     e.preventDefault();
-    const mrrMap = { Pilot: 0, Starter: 15000, Growth: 40000 };
-    const id = 'client-' + Date.now();
-    const record = {
-      id,
-      brandName: newClient.brandName,
-      founderName: newClient.founderName,
-      email: newClient.email,
-      whatsapp: newClient.whatsapp,
-      plan: newClient.plan,
-      mrr: mrrMap[newClient.plan] ?? 0,
-      status: newClient.plan === 'Pilot' ? 'Pilot (14-Day)' : 'Active',
-      channels: ['Shopify', 'WhatsApp'],
-      milestones: {
-        catalogUploaded: false,
-        shopifyConnected: false,
-        whatsappLinked: false,
-        warehousesSet: true,
-        firstLiveSync: false,
-      },
-      createdAt: new Date().toISOString().slice(0, 10),
-    };
-    setClients((prev) => [record, ...prev]);
-    setWarehouses((prev) => [
-      ...prev,
-      { id: 'wh-' + Date.now(), clientId: id, name: 'Main Lagos Hub', location: 'Lagos, Nigeria' },
-    ]);
-    if (isFirebaseConfigured && db) {
-      await setDoc(doc(db, 'clients', id), { ...record, serverCreatedAt: serverTimestamp() }).catch(() => {});
-    }
-    setSelectedClientId(id);
-    setShowAddClient(false);
+    if (busyKey) return;
 
-    // Automatically send welcome email upon connecting client
-    await dispatchWelcomeEmail(record);
-    setNewClient({ brandName: '', founderName: '', email: '', whatsapp: '', plan: 'Pilot' });
+    const cleanEmail = newClient.email.trim().toLowerCase();
+    const planShort = newClient.plan;
+    const planLabel = PLAN_LABEL_BY_SHORT[planShort] || '14-Day Free Pilot';
+
+    setBusyKey('new-client');
+    try {
+      // 1. Create Auth account & mint setup link first (keeps modal open if this fails)
+      const inviteData = await inviteClientAccount({
+        email: cleanEmail,
+        founderName: newClient.founderName,
+        brandName: newClient.brandName,
+        plan: planLabel,
+      });
+
+      const id = inviteData?.uid || 'client-' + Date.now();
+      const record = {
+        id,
+        clientId: id,
+        brandName: newClient.brandName.trim(),
+        founderName: newClient.founderName.trim(),
+        email: cleanEmail,
+        whatsapp: newClient.whatsapp.trim(),
+        plan: planShort,
+        mrr: MRR_BY_PLAN[planShort] ?? 0,
+        status: planShort === 'Pilot' ? 'Pilot (14-Day)' : 'Active',
+        channels: ['Shopify', 'WhatsApp'],
+        milestones: {
+          catalogUploaded: false,
+          shopifyConnected: false,
+          whatsappLinked: false,
+          warehousesSet: true,
+          firstLiveSync: false,
+        },
+        createdAt: new Date().toISOString().slice(0, 10),
+      };
+
+      setClients((prev) => [record, ...prev.filter((c) => c.id !== id)]);
+      setWarehouses((prev) => [
+        ...prev,
+        { id: 'wh-' + Date.now(), clientId: id, name: 'Main Lagos Hub', location: 'Lagos, Nigeria' },
+      ]);
+
+      if (isFirebaseConfigured && db) {
+        await setDoc(
+          doc(db, 'clients', id),
+          { ...record, serverCreatedAt: serverTimestamp() },
+          { merge: true }
+        ).catch(() => {});
+      }
+
+      setSelectedClientId(id);
+      setShowAddClient(false);
+      setNewClient({ brandName: '', founderName: '', email: '', whatsapp: '', plan: 'Pilot' });
+
+      // 2. Send welcome email containing the one-click password-setup link
+      try {
+        await dispatchWelcomeEmail({
+          ...record,
+          plan: planLabel,
+          portalUrl: inviteData?.portalUrl,
+          setPasswordUrl: inviteData?.setPasswordUrl,
+        });
+      } catch (mailErr) {
+        showToast(
+          `Client created, but welcome email failed: ${mailErr?.message || 'Unknown error'}. Click Resend Welcome Mail to retry.`,
+          'error'
+        );
+      }
+    } catch (err) {
+      showToast(err?.message || 'Could not create merchant login.', 'error');
+    } finally {
+      setBusyKey(null);
+    }
   };
 
   const handleApproveRegistration = async (reg) => {
-    const mrrMap = { '14-Day Free Pilot': 0, Starter: 15000, Growth: 40000 };
-    const planShort = reg.plan?.includes('Growth') ? 'Growth' : reg.plan?.includes('Starter') ? 'Starter' : 'Pilot';
-    const id = 'client-' + Date.now();
-    const record = {
-      id,
-      brandName: reg.brandName,
-      founderName: reg.founderName,
-      email: reg.email,
-      whatsapp: reg.whatsapp,
-      plan: planShort,
-      mrr: mrrMap[reg.plan] ?? 0,
-      status: planShort === 'Pilot' ? 'Pilot (14-Day)' : 'Active',
-      channels: reg.channels || ['Shopify', 'WhatsApp'],
-      milestones: {
-        catalogUploaded: false,
-        shopifyConnected: false,
-        whatsappLinked: false,
-        warehousesSet: true,
-        firstLiveSync: false,
-      },
-      createdAt: new Date().toISOString().slice(0, 10),
-    };
-    setClients((prev) => [record, ...prev]);
-    setWarehouses((prev) => [
-      ...prev,
-      { id: 'wh-' + Date.now(), clientId: id, name: 'Primary Warehouse', location: 'Lagos, Nigeria' },
-    ]);
-    setRegistrations((prev) => prev.filter((r) => r.id !== reg.id));
-    if (isFirebaseConfigured && db) {
-      await setDoc(doc(db, 'clients', id), record).catch(() => {});
-      await updateDoc(doc(db, 'pilot_registrations', reg.id), { approved: true }).catch(() => {});
-    }
-    setSelectedClientId(id);
+    if (busyKey) return;
 
-    // Automatically send welcome email when approving client
-    await dispatchWelcomeEmail(record);
+    const cleanEmail = String(reg.email || '').trim().toLowerCase();
+    const planShort = reg.plan?.includes('Growth')
+      ? 'Growth'
+      : reg.plan?.includes('Starter')
+      ? 'Starter'
+      : 'Pilot';
+    const planLabel = PLAN_LABEL_BY_SHORT[planShort] || reg.plan || '14-Day Free Pilot';
+
+    setBusyKey(reg.id);
+    try {
+      // 1. Create Auth account & mint setup link first (keeps registration pending if this fails)
+      const inviteData = await inviteClientAccount({
+        email: cleanEmail,
+        founderName: reg.founderName,
+        brandName: reg.brandName,
+        plan: planLabel,
+      });
+
+      const id = inviteData?.uid || 'client-' + Date.now();
+      const record = {
+        id,
+        clientId: id,
+        brandName: reg.brandName,
+        founderName: reg.founderName,
+        email: cleanEmail,
+        whatsapp: reg.whatsapp,
+        plan: planShort,
+        mrr: MRR_BY_PLAN[planShort] ?? 0,
+        status: planShort === 'Pilot' ? 'Pilot (14-Day)' : 'Active',
+        channels: reg.channels || ['Shopify', 'WhatsApp'],
+        milestones: {
+          catalogUploaded: false,
+          shopifyConnected: false,
+          whatsappLinked: false,
+          warehousesSet: true,
+          firstLiveSync: false,
+        },
+        createdAt: new Date().toISOString().slice(0, 10),
+      };
+
+      setClients((prev) => [record, ...prev.filter((c) => c.id !== id)]);
+      setWarehouses((prev) => [
+        ...prev,
+        { id: 'wh-' + Date.now(), clientId: id, name: 'Primary Warehouse', location: 'Lagos, Nigeria' },
+      ]);
+      setRegistrations((prev) => prev.filter((r) => r.id !== reg.id));
+
+      if (isFirebaseConfigured && db) {
+        await setDoc(doc(db, 'clients', id), record, { merge: true }).catch(() => {});
+        await updateDoc(doc(db, 'pilot_registrations', reg.id), { approved: true }).catch(() => {});
+      }
+
+      setSelectedClientId(id);
+
+      // 2. Send welcome email containing the one-click password-setup link
+      try {
+        await dispatchWelcomeEmail({
+          ...record,
+          plan: planLabel,
+          portalUrl: inviteData?.portalUrl,
+          setPasswordUrl: inviteData?.setPasswordUrl,
+        });
+      } catch (mailErr) {
+        showToast(
+          `Merchant approved & login created, but email failed: ${mailErr?.message || 'Unknown error'}. Click Resend Welcome Mail to retry.`,
+          'error'
+        );
+      }
+    } catch (err) {
+      showToast(err?.message || 'Could not approve merchant.', 'error');
+    } finally {
+      setBusyKey(null);
+    }
   };
 
   const handleAddWarehouse = (e) => {
     e.preventDefault();
     setWarehouses((prev) => [
       ...prev,
-      { id: 'wh-' + Date.now(), clientId: selectedClient.id, name: newWarehouse.name, location: newWarehouse.location },
+      {
+        id: 'wh-' + Date.now(),
+        clientId: selectedClient.id,
+        name: newWarehouse.name,
+        location: newWarehouse.location,
+      },
     ]);
     setNewWarehouse({ name: '', location: '' });
     setShowAddWarehouse(false);
@@ -337,7 +559,10 @@ export default function AdminApp({ onSwitchToClient }) {
     setInventory((prev) => {
       const updated = prev.map((i) => (i.id === sourceItem.id ? { ...i, stock: i.stock - qty } : i));
       const existingDest = updated.find(
-        (i) => i.clientId === sourceItem.clientId && i.warehouseId === transferData.toWarehouseId && i.sku === sourceItem.sku
+        (i) =>
+          i.clientId === sourceItem.clientId &&
+          i.warehouseId === transferData.toWarehouseId &&
+          i.sku === sourceItem.sku
       );
       if (existingDest) {
         return updated.map((i) => (i.id === existingDest.id ? { ...i, stock: i.stock + qty } : i));
@@ -416,8 +641,19 @@ export default function AdminApp({ onSwitchToClient }) {
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col md:flex-row">
       {/* Live Toast Notification */}
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 px-4 py-3 rounded-2xl bg-emerald-500 text-slate-950 font-bold text-xs shadow-2xl flex items-center gap-2 animate-scale-in">
-          <Mail className="w-4 h-4" /> {toast}
+        <div
+          className={`fixed bottom-5 right-5 z-50 max-w-sm px-4 py-3 rounded-2xl font-bold text-xs shadow-2xl flex items-center gap-2 animate-scale-in ${
+            toast.type === 'error'
+              ? 'bg-rose-500 text-white'
+              : 'bg-emerald-500 text-slate-950'
+          }`}
+        >
+          {toast.type === 'error' ? (
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+          ) : (
+            <Mail className="w-4 h-4 shrink-0" />
+          )}
+          <span>{toast.text}</span>
         </div>
       )}
 
@@ -426,7 +662,7 @@ export default function AdminApp({ onSwitchToClient }) {
         <div>
           <div className="flex items-center gap-2.5 px-2 mb-6">
             <div className="w-9 h-9 rounded-xl bg-emerald-500 flex items-center justify-center font-extrabold text-slate-950">
-              SF
+              SV
             </div>
             <div>
               <h1 className="font-bold text-white leading-tight">Stokva</h1>
@@ -504,14 +740,14 @@ export default function AdminApp({ onSwitchToClient }) {
               <div>
                 <h2 className="text-2xl font-bold text-white">Clients & Onboarding Hub</h2>
                 <p className="text-sm text-slate-400">
-                  Connecting or approving any client automatically sends them a branded welcome email.
+                  Connecting or approving any client creates their login and sends a password-setup welcome email.
                 </p>
               </div>
               <div className="flex gap-2.5">
                 <button
                   onClick={() =>
                     exportToCSV(
-                      'syncflow-clients.csv',
+                      'stokva-clients.csv',
                       clients.map((c) => ({
                         Brand: c.brandName,
                         Founder: c.founderName,
@@ -573,7 +809,9 @@ export default function AdminApp({ onSwitchToClient }) {
                         <div>
                           <p className="font-semibold text-white text-sm">
                             {reg.brandName}{' '}
-                            <span className="text-xs text-slate-400 font-normal">({reg.founderName} • {reg.email})</span>
+                            <span className="text-xs text-slate-400 font-normal">
+                              ({reg.founderName} • {reg.email})
+                            </span>
                           </p>
                           <p className="text-xs text-slate-400">
                             {reg.plan} • Call: {reg.callDate || reg.callDateISO} at {reg.callTime} • WA: {reg.whatsapp}
@@ -581,9 +819,13 @@ export default function AdminApp({ onSwitchToClient }) {
                         </div>
                         <button
                           onClick={() => handleApproveRegistration(reg)}
-                          className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold flex items-center gap-1.5"
+                          disabled={busyKey === reg.id}
+                          className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 text-xs font-bold flex items-center gap-1.5"
                         >
-                          <Mail className="w-3.5 h-3.5" /> Approve & Send Welcome Email
+                          <Mail className="w-3.5 h-3.5" />
+                          {busyKey === reg.id
+                            ? 'Creating Login...'
+                            : 'Approve & Send Welcome Email'}
                         </button>
                       </div>
                     ))}
@@ -645,10 +887,12 @@ export default function AdminApp({ onSwitchToClient }) {
                       </div>
                       <div className="flex items-center gap-2.5">
                         <button
-                          onClick={() => dispatchWelcomeEmail(client)}
-                          className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 hover:border-emerald-500/40 text-xs font-semibold text-emerald-300 flex items-center gap-1.5"
+                          onClick={() => handleResendWelcome(client)}
+                          disabled={busyKey === client.id}
+                          className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 hover:border-emerald-500/40 disabled:opacity-50 text-xs font-semibold text-emerald-300 flex items-center gap-1.5"
                         >
-                          <Mail className="w-3.5 h-3.5" /> Resend Welcome Mail
+                          <Mail className="w-3.5 h-3.5" />
+                          {busyKey === client.id ? 'Sending...' : 'Resend Welcome Mail'}
                         </button>
                         <button
                           onClick={() => {
@@ -899,7 +1143,7 @@ export default function AdminApp({ onSwitchToClient }) {
                 </p>
               </div>
               <button
-                onClick={() => exportToCSV('syncflow-orders.csv', clientOrders)}
+                onClick={() => exportToCSV('stokva-orders.csv', clientOrders)}
                 className="px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
               >
                 <Download className="w-4 h-4" /> Export Orders CSV
@@ -1004,15 +1248,22 @@ export default function AdminApp({ onSwitchToClient }) {
             <div className="flex justify-between items-center border-b border-slate-800 pb-3">
               <div>
                 <h3 className="font-bold text-white text-sm">{previewEmail.subject}</h3>
-                <p className="text-xs text-slate-400">To: {previewEmail.to} • Sent {previewEmail.sentAt}</p>
+                <p className="text-xs text-slate-400">
+                  To: {previewEmail.to} • Sent {previewEmail.sentAt}
+                </p>
               </div>
-              <button onClick={() => setPreviewEmail(null)}><X className="w-5 h-5 text-slate-400" /></button>
+              <button onClick={() => setPreviewEmail(null)}>
+                <X className="w-5 h-5 text-slate-400" />
+              </button>
             </div>
             <pre className="whitespace-pre-wrap font-sans text-xs text-slate-300 bg-slate-950 p-4 rounded-xl border border-slate-800 leading-relaxed">
               {previewEmail.body}
             </pre>
             <div className="flex justify-end">
-              <button onClick={() => setPreviewEmail(null)} className="px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs">
+              <button
+                onClick={() => setPreviewEmail(null)}
+                className="px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs"
+              >
                 Done
               </button>
             </div>
@@ -1028,13 +1279,20 @@ export default function AdminApp({ onSwitchToClient }) {
               <h3 className="font-bold text-white flex items-center gap-2">
                 <Sparkles className="w-5 h-5 text-emerald-400" /> AI Supplier Restock Draft
               </h3>
-              <button onClick={() => setAiModal({ ...aiModal, open: false })}><X className="w-5 h-5 text-slate-400" /></button>
+              <button onClick={() => setAiModal({ ...aiModal, open: false })}>
+                <X className="w-5 h-5 text-slate-400" />
+              </button>
             </div>
             {aiModal.loading ? (
               <p className="text-sm text-slate-400 py-6 text-center">Drafting WhatsApp message with Gemini AI...</p>
             ) : (
               <>
-                <textarea rows={5} value={aiModal.text} onChange={(e) => setAiModal({ ...aiModal, text: e.target.value })} className="w-full rounded-xl bg-slate-950 border border-slate-800 p-3 text-sm text-slate-200" />
+                <textarea
+                  rows={5}
+                  value={aiModal.text}
+                  onChange={(e) => setAiModal({ ...aiModal, text: e.target.value })}
+                  className="w-full rounded-xl bg-slate-950 border border-slate-800 p-3 text-sm text-slate-200"
+                />
                 <div className="flex gap-2.5">
                   <button
                     onClick={() => {
@@ -1066,7 +1324,7 @@ export default function AdminApp({ onSwitchToClient }) {
         open={showAddSku}
         onClose={() => setShowAddSku(false)}
         warehouses={clientWarehouses}
-        brandPrefix={(selectedClient?.brandName || 'SF').slice(0, 3).toUpperCase()}
+        brandPrefix={(selectedClient?.brandName || 'SV').slice(0, 3).toUpperCase()}
         onSave={(prod) => {
           setInventory((prev) => [
             { id: 'inv-' + Date.now(), clientId: selectedClient.id, supplierId: clientSuppliers[0]?.id || '', ...prod },
@@ -1078,29 +1336,74 @@ export default function AdminApp({ onSwitchToClient }) {
       {/* CONNECT NEW CLIENT MODAL */}
       {showAddClient && (
         <div className="fixed inset-0 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-          <form onSubmit={handleAddClient} className="bg-slate-900 border border-slate-700 rounded-3xl max-w-md w-full overflow-hidden animate-scale-in">
+          <form
+            onSubmit={handleAddClient}
+            className="bg-slate-900 border border-slate-700 rounded-3xl max-w-md w-full overflow-hidden animate-scale-in"
+          >
             <div className="px-6 py-4 border-b border-slate-800 bg-slate-950/60 flex justify-between items-center">
               <div>
                 <h3 className="font-bold text-white text-sm">Connect New Merchant</h3>
-                <p className="text-[11px] text-emerald-400">Triggers automatic welcome email on save</p>
+                <p className="text-[11px] text-emerald-400">Creates login & sends welcome email on save</p>
               </div>
-              <button type="button" onClick={() => setShowAddClient(false)}><X className="w-5 h-5 text-slate-400" /></button>
+              <button type="button" onClick={() => setShowAddClient(false)}>
+                <X className="w-5 h-5 text-slate-400" />
+              </button>
             </div>
             <div className="p-6 space-y-3.5">
-              <input required placeholder="Brand Name (e.g. Lagos Drip)" value={newClient.brandName} onChange={(e) => setNewClient({ ...newClient, brandName: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white" />
-              <input required placeholder="Founder Name" value={newClient.founderName} onChange={(e) => setNewClient({ ...newClient, founderName: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white" />
-              <input required type="email" placeholder="Founder Email (receives welcome mail)" value={newClient.email} onChange={(e) => setNewClient({ ...newClient, email: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white" />
-              <input required placeholder="WhatsApp (e.g. 2348012345678)" value={newClient.whatsapp} onChange={(e) => setNewClient({ ...newClient, whatsapp: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white" />
-              <select value={newClient.plan} onChange={(e) => setNewClient({ ...newClient, plan: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white">
+              <input
+                required
+                placeholder="Brand Name (e.g. Lagos Drip)"
+                value={newClient.brandName}
+                onChange={(e) => setNewClient({ ...newClient, brandName: e.target.value })}
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white"
+              />
+              <input
+                required
+                placeholder="Founder Name"
+                value={newClient.founderName}
+                onChange={(e) => setNewClient({ ...newClient, founderName: e.target.value })}
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white"
+              />
+              <input
+                required
+                type="email"
+                placeholder="Founder Email (receives welcome mail)"
+                value={newClient.email}
+                onChange={(e) => setNewClient({ ...newClient, email: e.target.value })}
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white"
+              />
+              <input
+                required
+                placeholder="WhatsApp (e.g. 2348012345678)"
+                value={newClient.whatsapp}
+                onChange={(e) => setNewClient({ ...newClient, whatsapp: e.target.value })}
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white"
+              />
+              <select
+                value={newClient.plan}
+                onChange={(e) => setNewClient({ ...newClient, plan: e.target.value })}
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white"
+              >
                 <option value="Pilot">14-Day Free Pilot (₦0)</option>
                 <option value="Starter">Starter Plan (₦15,000/mo)</option>
                 <option value="Growth">Growth Plan (₦40,000/mo)</option>
               </select>
             </div>
             <div className="px-6 py-4 bg-slate-950/80 border-t border-slate-800 flex justify-end gap-2.5">
-              <button type="button" onClick={() => setShowAddClient(false)} className="px-4 py-2 rounded-xl bg-slate-800 text-xs font-semibold text-slate-200">Cancel</button>
-              <button type="submit" className="px-5 py-2 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs flex items-center gap-1.5">
-                <Mail className="w-3.5 h-3.5" /> Connect & Send Email
+              <button
+                type="button"
+                onClick={() => setShowAddClient(false)}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-xs font-semibold text-slate-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busyKey === 'new-client'}
+                className="px-5 py-2 rounded-xl bg-emerald-500 disabled:opacity-50 text-slate-950 font-bold text-xs flex items-center gap-1.5"
+              >
+                <Mail className="w-3.5 h-3.5" />
+                {busyKey === 'new-client' ? 'Connecting...' : 'Connect & Send Email'}
               </button>
             </div>
           </form>
@@ -1110,16 +1413,41 @@ export default function AdminApp({ onSwitchToClient }) {
       {/* ADD WAREHOUSE MODAL */}
       {showAddWarehouse && (
         <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
-          <form onSubmit={handleAddWarehouse} className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-3 animate-scale-in">
+          <form
+            onSubmit={handleAddWarehouse}
+            className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-3 animate-scale-in"
+          >
             <div className="flex justify-between items-center">
               <h3 className="font-bold text-white">Add Warehouse Location</h3>
-              <button type="button" onClick={() => setShowAddWarehouse(false)}><X className="w-5 h-5 text-slate-400" /></button>
+              <button type="button" onClick={() => setShowAddWarehouse(false)}>
+                <X className="w-5 h-5 text-slate-400" />
+              </button>
             </div>
-            <input required placeholder="Warehouse Name (e.g. Abuja Store)" value={newWarehouse.name} onChange={(e) => setNewWarehouse({ ...newWarehouse, name: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white" />
-            <input required placeholder="Location (e.g. Wuse 2, Abuja)" value={newWarehouse.location} onChange={(e) => setNewWarehouse({ ...newWarehouse, location: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white" />
+            <input
+              required
+              placeholder="Warehouse Name (e.g. Abuja Store)"
+              value={newWarehouse.name}
+              onChange={(e) => setNewWarehouse({ ...newWarehouse, name: e.target.value })}
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white"
+            />
+            <input
+              required
+              placeholder="Location (e.g. Wuse 2, Abuja)"
+              value={newWarehouse.location}
+              onChange={(e) => setNewWarehouse({ ...newWarehouse, location: e.target.value })}
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white"
+            />
             <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setShowAddWarehouse(false)} className="px-4 py-2 rounded-xl bg-slate-800 text-xs font-semibold text-slate-300">Cancel</button>
-              <button type="submit" className="px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs">Save Warehouse</button>
+              <button
+                type="button"
+                onClick={() => setShowAddWarehouse(false)}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-xs font-semibold text-slate-300"
+              >
+                Cancel
+              </button>
+              <button type="submit" className="px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs">
+                Save Warehouse
+              </button>
             </div>
           </form>
         </div>
@@ -1128,21 +1456,58 @@ export default function AdminApp({ onSwitchToClient }) {
       {/* TRANSFER STOCK MODAL */}
       {showTransferModal && (
         <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
-          <form onSubmit={handleTransferStock} className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-3 animate-scale-in">
+          <form
+            onSubmit={handleTransferStock}
+            className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-3 animate-scale-in"
+          >
             <div className="flex justify-between items-center">
               <h3 className="font-bold text-white">Transfer Stock Between Warehouses</h3>
-              <button type="button" onClick={() => setShowTransferModal(false)}><X className="w-5 h-5 text-slate-400" /></button>
+              <button type="button" onClick={() => setShowTransferModal(false)}>
+                <X className="w-5 h-5 text-slate-400" />
+              </button>
             </div>
-            <select value={transferData.skuId} onChange={(e) => setTransferData({ ...transferData, skuId: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white">
-              {clientInventory.map((i) => <option key={i.id} value={i.id}>{i.name} ({i.stock} available)</option>)}
+            <select
+              value={transferData.skuId}
+              onChange={(e) => setTransferData({ ...transferData, skuId: e.target.value })}
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white"
+            >
+              {clientInventory.map((i) => (
+                <option key={i.id} value={i.id}>
+                  {i.name} ({i.stock} available)
+                </option>
+              ))}
             </select>
-            <select value={transferData.toWarehouseId} onChange={(e) => setTransferData({ ...transferData, toWarehouseId: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white">
-              {clientWarehouses.map((w) => <option key={w.id} value={w.id}>To: {w.name}</option>)}
+            <select
+              value={transferData.toWarehouseId}
+              onChange={(e) => setTransferData({ ...transferData, toWarehouseId: e.target.value })}
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white"
+            >
+              {clientWarehouses.map((w) => (
+                <option key={w.id} value={w.id}>
+                  To: {w.name}
+                </option>
+              ))}
             </select>
-            <input required type="number" min="1" value={transferData.qty} onChange={(e) => setTransferData({ ...transferData, qty: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white" placeholder="Quantity to transfer" />
+            <input
+              required
+              type="number"
+              min="1"
+              value={transferData.qty}
+              onChange={(e) => setTransferData({ ...transferData, qty: e.target.value })}
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white"
+              placeholder="Quantity to transfer"
+            />
             <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setShowTransferModal(false)} className="px-4 py-2 rounded-xl bg-slate-800 text-xs font-semibold text-slate-300">Cancel</button>
-              <button type="submit" className="px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs">Confirm Transfer</button>
+              <button
+                type="button"
+                onClick={() => setShowTransferModal(false)}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-xs font-semibold text-slate-300"
+              >
+                Cancel
+              </button>
+              <button type="submit" className="px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs">
+                Confirm Transfer
+              </button>
             </div>
           </form>
         </div>
@@ -1151,18 +1516,55 @@ export default function AdminApp({ onSwitchToClient }) {
       {/* ADD SUPPLIER MODAL */}
       {showAddSupplier && (
         <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
-          <form onSubmit={handleAddSupplier} className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-3 animate-scale-in">
+          <form
+            onSubmit={handleAddSupplier}
+            className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-3 animate-scale-in"
+          >
             <div className="flex justify-between items-center">
               <h3 className="font-bold text-white">Add Supplier</h3>
-              <button type="button" onClick={() => setShowAddSupplier(false)}><X className="w-5 h-5 text-slate-400" /></button>
+              <button type="button" onClick={() => setShowAddSupplier(false)}>
+                <X className="w-5 h-5 text-slate-400" />
+              </button>
             </div>
-            <input required placeholder="Supplier Name" value={newSupplier.name} onChange={(e) => setNewSupplier({ ...newSupplier, name: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white" />
-            <input required placeholder="Contact Person" value={newSupplier.contact} onChange={(e) => setNewSupplier({ ...newSupplier, contact: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white" />
-            <input required placeholder="WhatsApp (234...)" value={newSupplier.whatsapp} onChange={(e) => setNewSupplier({ ...newSupplier, whatsapp: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white" />
-            <input required placeholder="Category (e.g. Fabrics, Packaging)" value={newSupplier.category} onChange={(e) => setNewSupplier({ ...newSupplier, category: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white" />
+            <input
+              required
+              placeholder="Supplier Name"
+              value={newSupplier.name}
+              onChange={(e) => setNewSupplier({ ...newSupplier, name: e.target.value })}
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white"
+            />
+            <input
+              required
+              placeholder="Contact Person"
+              value={newSupplier.contact}
+              onChange={(e) => setNewSupplier({ ...newSupplier, contact: e.target.value })}
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white"
+            />
+            <input
+              required
+              placeholder="WhatsApp (234...)"
+              value={newSupplier.whatsapp}
+              onChange={(e) => setNewSupplier({ ...newSupplier, whatsapp: e.target.value })}
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white"
+            />
+            <input
+              required
+              placeholder="Category (e.g. Fabrics, Packaging)"
+              value={newSupplier.category}
+              onChange={(e) => setNewSupplier({ ...newSupplier, category: e.target.value })}
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white"
+            />
             <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setShowAddSupplier(false)} className="px-4 py-2 rounded-xl bg-slate-800 text-xs font-semibold text-slate-300">Cancel</button>
-              <button type="submit" className="px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs">Save Supplier</button>
+              <button
+                type="button"
+                onClick={() => setShowAddSupplier(false)}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-xs font-semibold text-slate-300"
+              >
+                Cancel
+              </button>
+              <button type="submit" className="px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 font-bold text-xs">
+                Save Supplier
+              </button>
             </div>
           </form>
         </div>

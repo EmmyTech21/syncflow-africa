@@ -23,7 +23,8 @@ import {
   X,
   CalendarPlus,
 } from 'lucide-react';
-import { addDoc, collection, serverTimestamp } from 'firebase/firestore';
+
+import { addDoc, collection, doc, getDoc, serverTimestamp } from 'firebase/firestore';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { db, auth, isFirebaseConfigured } from './firebase';
 import { generateRestockMessage, exportToCSV, formatNaira } from './ai';
@@ -71,12 +72,37 @@ export default function ClientApp({ onSwitchToAdmin }) {
     }
   });
 
-  useEffect(() => {
+useEffect(() => {
     if (!isFirebaseConfigured || !auth) return;
-    return onAuthStateChanged(auth, (u) => {
-      if (u) {
-        setClientUser({ uid: u.uid, email: u.email, brandName: 'NZURIDRIP Streetwear', role: 'client' });
+    return onAuthStateChanged(auth, async (u) => {
+      if (!u) {
+        setClientUser(null);
+        return;
       }
+      let profile = {
+        uid: u.uid,
+        email: u.email,
+        brandName: 'Your Workspace',
+        plan: '14-Day Free Pilot',
+        role: 'client',
+      };
+      if (db) {
+        try {
+          const snap = await getDoc(doc(db, 'clients', u.uid));
+          if (snap.exists()) {
+            const data = snap.data();
+            profile = {
+              ...profile,
+              brandName: data.brandName || data.name || profile.brandName,
+              plan: data.plan || profile.plan,
+            };
+          }
+        } catch (err) {
+          console.warn('Could not load client profile:', err?.message || err);
+        }
+      }
+      setClientUser(profile);
+      setPortalBrand(profile.brandName);
     });
   }, []);
 

@@ -22,11 +22,22 @@ Let's stop overselling and scale ${brandName}!
 }
 
 export async function sendClientWelcomeEmail(params = {}) {
-  const to_email = params.toEmail || params.email || params.to_email;
+  const to_email = (params.toEmail || params.email || params.to_email || '').trim();
   const to_name = params.founderName || params.founder || params.to_name || 'Founder';
   const brand_name = params.brandName || params.name || params.brand_name || 'Your Brand';
   const plan_name = params.plan || params.plan_name || '14-Day Free Pilot';
-  const portal_url = params.portalUrl || params.portal_url || window.location.origin;
+  const set_password_url = params.setPasswordUrl || params.set_password_url || '';
+
+  const rawBaseUrl = params.portalUrl || params.portal_url || window.location.origin;
+  let portal_url = rawBaseUrl;
+  try {
+    const urlObj = new URL(rawBaseUrl);
+    urlObj.searchParams.set('portal', '1');
+    if (to_email) urlObj.searchParams.set('email', to_email);
+    portal_url = urlObj.toString();
+  } catch {
+    portal_url = rawBaseUrl;
+  }
 
   const { subject, body } = buildWelcomeEmailBody({
     brandName: brand_name,
@@ -53,6 +64,7 @@ export async function sendClientWelcomeEmail(params = {}) {
       brand_name,
       plan_name,
       portal_url,
+      set_password_url,
     }),
   });
 
