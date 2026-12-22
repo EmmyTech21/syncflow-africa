@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import PasteAndSyncBar from './components/PasteAndSyncBar';
 import {
-  Zap,
   Sparkles,
   CheckCircle2,
   Calendar,
@@ -13,7 +12,6 @@ import {
   Copy,
   Check,
   AlertTriangle,
-  Lock,
   LogOut,
   Building2,
   User,
@@ -22,14 +20,28 @@ import {
   Globe,
   X,
   CalendarPlus,
+  Search,
+  Trash2,
+  Package,
+  TrendingUp,
+  Clock,
 } from 'lucide-react';
-
-import { addDoc, collection, doc, getDoc, serverTimestamp } from 'firebase/firestore';
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { db, auth, isFirebaseConfigured } from './firebase';
 import { generateRestockMessage, exportToCSV, formatNaira } from './ai';
 import { buildGoogleCalendarUrl, downloadICSInvite } from './emailService';
-import { INITIAL_INVENTORY, INITIAL_WAREHOUSES } from './seedData';
 import AuthGate from './components/AuthGate';
 import ProductModal from './components/ProductModal';
 import BookingCalendar from './components/BookingCalendar';
@@ -38,7 +50,7 @@ import Reveal from './components/Reveal';
 const FAQS = [
   {
     q: 'Do my staff need to stop selling on WhatsApp?',
-    a: 'Not at all. Your sales reps keep closing orders on WhatsApp and Instagram DMs—SyncFlow sits quietly behind the scenes and keeps your website and WhatsApp stock counts identical in real time.',
+    a: 'Not at all. Your sales reps keep closing orders on WhatsApp and Instagram DMs—Stokva sits quietly behind the scenes and keeps your website and WhatsApp stock counts identical in real time.',
   },
   {
     q: 'How long does setup take for my Shopify store?',
@@ -50,6 +62,8 @@ const FAQS = [
   },
 ];
 
+const SALE_CHANNELS = ['WhatsApp', 'Instagram DM', 'Shopify', 'Bank Transfer'];
+
 function getNextBusinessDayISO() {
   const d = new Date();
   do {
@@ -58,34 +72,123 @@ function getNextBusinessDayISO() {
   return d.toISOString().slice(0, 10);
 }
 
+function getTodayWATISO() {
+  return new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Lagos' });
+}
+
+function getSortMillis(item) {
+  if (item?.serverCreatedAt?.toMillis) return item.serverCreatedAt.toMillis();
+  const parsed = Date.parse(item?.createdAt || '');
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function formatTimeWAT(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return (
+    d.toLocaleTimeString('en-NG', {
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: 'Africa/Lagos',
+    }) + ' WAT'
+  );
+}
+
+function readLocalList(key) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(key) || '[]');
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalList(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {}
+}
+
 export default function ClientApp({ onSwitchToAdmin }) {
-  const [page, setPage] = useState('home'); // 'home' | 'register' | 'portal'
+  const [page, setPage] = useState(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      return params.get('portal') === '1' ? 'portal' : 'home';
+    } catch {
+      return 'home';
+    }
+  }); // 'home' | 'register' | 'portal'
+
   const [selectedPlan, setSelectedPlan] = useState('14-Day Free Pilot');
   const [openFaq, setOpenFaq] = useState(0);
 
-  // Client Auth State
+  // Client Auth State (uses localStorage only when Firebase is not configured)
   const [clientUser, setClientUser] = useState(() => {
+    if (isFirebaseConfigured) return null;
     try {
       return JSON.parse(localStorage.getItem('sf_auth_client') || 'null');
     } catch {
       return null;
     }
   });
+  const [authReady, setAuthReady] = useState(!isFirebaseConfigured);
 
-useEffect(() => {
-    if (!isFirebaseConfigured || !auth) return;
+  // Client Workspace State (strictly empty until loaded for the signed-in merchant)
+  const [portalBrand, setPortalBrand] = useState('Your Workspace');
+  const [portalWh, setPortalWh] = useState('ALL');
+  const [portalSearch, setPortalSearch] = useState('');
+  const [portalItems, setPortalItems] = useState([]);
+  const [portalWarehouses, setPortalWarehouses] = useState([]);
+  const [portalOrders, setPortalOrders] = useState([]);
+  const [workspaceLoading, setWorkspaceLoading] = useState(false);
+  const [portalNotice, setPortalNotice] = useState(null); // { type: 'success' | 'error', text: string }
+  const [busyProductId, setBusyProductId] = useState(null);
+  const [selectedChannels, setSelectedChannels] = useState({}); // { [productId]: channel }
+
+  // Modals
+  const [showAddProduct, setShowAddProduct] = useState(false);
+  const [showAddLocation, setShowAddLocation] = useState(false);
+  const [newLocation, setNewLocation] = useState({ name: '', location: '' });
+  const [savingLocation, setSavingLocation] = useState(false);
+  const [aiDraft, setAiDraft] = useState({
+    open: false,
+    loading: false,
+    text: '',
+    copied: false,
+    productName: '',
+  });
+
+  // Load real authenticated user & clients/{uid} profile
+  useEffect(() => {
+    if (!isFirebaseConfigured || !auth) {
+      setAuthReady(true);
+      return;
+    }
+
     return onAuthStateChanged(auth, async (u) => {
       if (!u) {
         setClientUser(null);
+        setPortalBrand('Your Workspace');
+        setPortalItems([]);
+        setPortalWarehouses([]);
+        setPortalOrders([]);
+        setPortalWh('ALL');
+        setPortalSearch('');
+        setAuthReady(true);
         return;
       }
+
       let profile = {
         uid: u.uid,
         email: u.email,
         brandName: 'Your Workspace',
+        founderName: u.displayName || 'Founder',
         plan: '14-Day Free Pilot',
+        whatsapp: '',
         role: 'client',
       };
+
       if (db) {
         try {
           const snap = await getDoc(doc(db, 'clients', u.uid));
@@ -94,25 +197,131 @@ useEffect(() => {
             profile = {
               ...profile,
               brandName: data.brandName || data.name || profile.brandName,
+              founderName: data.founderName || profile.founderName,
               plan: data.plan || profile.plan,
+              whatsapp: data.whatsapp || '',
             };
           }
         } catch (err) {
           console.warn('Could not load client profile:', err?.message || err);
         }
       }
+
       setClientUser(profile);
       setPortalBrand(profile.brandName);
+      setAuthReady(true);
     });
   }, []);
+
+  // Load isolated per-merchant inventory, warehouses, and recent order_logs
+  useEffect(() => {
+    const uid = clientUser?.uid;
+    if (!uid) {
+      setPortalItems([]);
+      setPortalWarehouses([]);
+      setPortalOrders([]);
+      setWorkspaceLoading(false);
+      return;
+    }
+
+    setPortalWh('ALL');
+    setPortalSearch('');
+
+    // Offline / local fallback mode (still starts empty per merchant, no seed streetwear)
+    if (!isFirebaseConfigured || !db) {
+      setPortalItems(readLocalList(`sv_items_${uid}`));
+      setPortalWarehouses(readLocalList(`sv_warehouses_${uid}`));
+      setPortalOrders(readLocalList(`sv_orders_${uid}`));
+      setWorkspaceLoading(false);
+      return;
+    }
+
+    setWorkspaceLoading(true);
+    let inventoryLoaded = false;
+    let warehousesLoaded = false;
+
+    const finishLoadingIfReady = () => {
+      if (inventoryLoaded && warehousesLoaded) setWorkspaceLoading(false);
+    };
+
+    const invQuery = query(collection(db, 'inventory'), where('clientId', '==', uid));
+    const whQuery = query(collection(db, 'warehouses'), where('clientId', '==', uid));
+    const ordQuery = query(collection(db, 'order_logs'), where('clientId', '==', uid));
+
+    const unsubInv = onSnapshot(
+      invQuery,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => getSortMillis(b) - getSortMillis(a));
+        setPortalItems(list);
+        inventoryLoaded = true;
+        finishLoadingIfReady();
+      },
+      (err) => {
+        console.warn('Inventory load error:', err?.message || err);
+        setPortalNotice({
+          type: 'error',
+          text: `Could not load inventory (${err?.code || 'error'}). Check Firestore rules.`,
+        });
+        inventoryLoaded = true;
+        finishLoadingIfReady();
+      }
+    );
+
+    const unsubWh = onSnapshot(
+      whQuery,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => getSortMillis(a) - getSortMillis(b));
+        setPortalWarehouses(list);
+        warehousesLoaded = true;
+        finishLoadingIfReady();
+      },
+      (err) => {
+        console.warn('Warehouses load error:', err?.message || err);
+        warehousesLoaded = true;
+        finishLoadingIfReady();
+      }
+    );
+
+    const unsubOrd = onSnapshot(
+      ordQuery,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => getSortMillis(b) - getSortMillis(a));
+        setPortalOrders(list);
+      },
+      (err) => {
+        console.warn('Order logs load error:', err?.message || err);
+      }
+    );
+
+    return () => {
+      unsubInv();
+      unsubWh();
+      unsubOrd();
+    };
+  }, [clientUser?.uid]);
+
+  const showNotice = (text, type = 'success') => {
+    setPortalNotice({ text, type });
+  };
 
   const handleClientLogout = async () => {
     if (isFirebaseConfigured && auth) await signOut(auth).catch(() => {});
     localStorage.removeItem('sf_auth_client');
     setClientUser(null);
+    setPortalBrand('Your Workspace');
+    setPortalItems([]);
+    setPortalWarehouses([]);
+    setPortalOrders([]);
+    setPortalNotice(null);
   };
 
-  // Interactive Hero Mini Simulator
+  // Interactive Hero Mini Simulator (public marketing homepage only)
   const [heroStock, setHeroStock] = useState(6);
   const [heroLog, setHeroLog] = useState('Live sync active across Shopify + WhatsApp');
 
@@ -130,18 +339,6 @@ useEffect(() => {
     callTime: '11:30 AM WAT',
   });
   const [submitted, setSubmitted] = useState(false);
-
-  // Client Portal State
-  const [portalBrand, setPortalBrand] = useState('NZURIDRIP Streetwear');
-  const [portalWh, setPortalWh] = useState('ALL');
-  const [portalItems, setPortalItems] = useState(
-    INITIAL_INVENTORY.filter((i) => i.clientId === 'client-nzuridrip')
-  );
-  const [portalNotice, setPortalNotice] = useState(null); // { type: 'success' | 'error', text: string }
-  const [showAddProduct, setShowAddProduct] = useState(false);
-  const [aiDraft, setAiDraft] = useState({ open: false, loading: false, text: '', copied: false });
-
-  const portalWarehouses = INITIAL_WAREHOUSES.filter((w) => w.clientId === 'client-nzuridrip');
 
   const toggleChannel = (ch) => {
     setForm((prev) => ({
@@ -174,6 +371,7 @@ useEffect(() => {
 
     const payload = {
       ...form,
+      email: form.email.trim().toLowerCase(),
       callDate: readableDate,
       plan: selectedPlan,
       approved: false,
@@ -181,11 +379,8 @@ useEffect(() => {
     };
 
     try {
-      const existing = JSON.parse(localStorage.getItem('sf_registrations') || '[]');
-      localStorage.setItem(
-        'sf_registrations',
-        JSON.stringify([{ id: 'reg-' + Date.now(), ...payload }, ...existing])
-      );
+      const existing = readLocalList('sf_registrations');
+      writeLocalList('sf_registrations', [{ id: 'reg-' + Date.now(), ...payload }, ...existing]);
     } catch {}
 
     if (isFirebaseConfigured && db) {
@@ -195,27 +390,175 @@ useEffect(() => {
       }).catch(() => {});
     }
 
-    setPortalBrand(form.brandName || 'NZURIDRIP Streetwear');
     setSubmitted(true);
   };
 
+  // Fallback option so ProductModal works smoothly even before a merchant creates custom locations
+  const modalWarehouses = useMemo(
+    () =>
+      portalWarehouses.length > 0
+        ? portalWarehouses
+        : [{ id: 'main', name: 'Main Location', location: 'Primary' }],
+    [portalWarehouses]
+  );
+
+  const getWarehouseLabel = (warehouseId, fallbackName) => {
+    if (fallbackName) return fallbackName;
+    const match = portalWarehouses.find((w) => w.id === warehouseId);
+    if (match) return match.name;
+    return warehouseId === 'main' ? 'Main Location' : '';
+  };
+
+  // Add a new product to this merchant's isolated Firestore inventory
+  const handleAddProduct = async (prod) => {
+    const uid = clientUser?.uid;
+    if (!uid) return;
+
+    const { id: _ignoredId, ...cleanProd } = prod || {};
+    const warehouseId = cleanProd.warehouseId || modalWarehouses[0]?.id || 'main';
+    const warehouseObj = modalWarehouses.find((w) => w.id === warehouseId);
+
+    const record = {
+      ...cleanProd,
+      clientId: uid,
+      name: String(cleanProd.name || 'Untitled Product').trim(),
+      sku: String(cleanProd.sku || `SKU-${Date.now().toString().slice(-5)}`).trim(),
+      price: Math.max(0, Number(cleanProd.price) || 0),
+      stock: Math.max(0, Number(cleanProd.stock) || 0),
+      threshold: Math.max(1, Number(cleanProd.threshold) || 5),
+      warehouseId,
+      warehouseName: warehouseObj?.name || 'Main Location',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (isFirebaseConfigured && db) {
+      try {
+        await addDoc(collection(db, 'inventory'), {
+          ...record,
+          serverCreatedAt: serverTimestamp(),
+        });
+        showNotice(`Added "${record.name}" to your inventory.`);
+      } catch (err) {
+        showNotice(err?.message || 'Could not save product to Firestore.', 'error');
+      }
+      return;
+    }
+
+    const next = [{ id: 'inv-' + Date.now(), ...record }, ...portalItems];
+    setPortalItems(next);
+    writeLocalList(`sv_items_${uid}`, next);
+    showNotice(`Added "${record.name}" to your workspace.`);
+  };
+
+  // Add a new warehouse / branch location
+  const handleAddLocation = async (e) => {
+    e.preventDefault();
+    const uid = clientUser?.uid;
+    const name = newLocation.name.trim();
+    if (!uid || !name || savingLocation) return;
+
+    setSavingLocation(true);
+    const record = {
+      clientId: uid,
+      name,
+      location: newLocation.location.trim(),
+      createdAt: new Date().toISOString(),
+    };
+
+    try {
+      if (isFirebaseConfigured && db) {
+        await addDoc(collection(db, 'warehouses'), {
+          ...record,
+          serverCreatedAt: serverTimestamp(),
+        });
+      } else {
+        const next = [...portalWarehouses, { id: 'wh-' + Date.now(), ...record }];
+        setPortalWarehouses(next);
+        writeLocalList(`sv_warehouses_${uid}`, next);
+      }
+      setNewLocation({ name: '', location: '' });
+      setShowAddLocation(false);
+      showNotice(`Added location "${name}".`);
+    } catch (err) {
+      showNotice(err?.message || 'Could not add location.', 'error');
+    } finally {
+      setSavingLocation(false);
+    }
+  };
+
+  // Persist a stock count update for one product
+  const updateProductStock = async (itemId, nextStock) => {
+    const uid = clientUser?.uid;
+    if (!uid) return;
+    const safeStock = Math.max(0, Number(nextStock) || 0);
+
+    if (isFirebaseConfigured && db) {
+      await updateDoc(doc(db, 'inventory', itemId), {
+        stock: safeStock,
+        updatedAt: new Date().toISOString(),
+        serverUpdatedAt: serverTimestamp(),
+      });
+      return;
+    }
+
+    setPortalItems((prev) => {
+      const updated = prev.map((p) => (p.id === itemId ? { ...p, stock: safeStock } : p));
+      writeLocalList(`sv_items_${uid}`, updated);
+      return updated;
+    });
+  };
+
+  // Delete a product cleanly
+  const handleDeleteProduct = async (item) => {
+    const uid = clientUser?.uid;
+    if (!uid || busyProductId === item.id) return;
+    const ok = window.confirm(`Remove "${item.name}" (${item.sku}) from your inventory?`);
+    if (!ok) return;
+
+    setBusyProductId(item.id);
+    try {
+      if (isFirebaseConfigured && db) {
+        await deleteDoc(doc(db, 'inventory', item.id));
+      } else {
+        const next = portalItems.filter((p) => p.id !== item.id);
+        setPortalItems(next);
+        writeLocalList(`sv_items_${uid}`, next);
+      }
+      showNotice(`Removed "${item.name}".`);
+    } catch (err) {
+      showNotice(err?.message || 'Could not delete product.', 'error');
+    } finally {
+      setBusyProductId(null);
+    }
+  };
+
   const openPortalAi = async (item) => {
-    setAiDraft({ open: true, loading: true, text: '', copied: false });
+    setAiDraft({ open: true, loading: true, text: '', copied: false, productName: item.name });
     const res = await generateRestockMessage({
       brandName: portalBrand,
       productName: item.name,
       sku: item.sku,
       currentStock: item.stock,
       reorderQty: 25,
-      supplierName: 'Aba Premium Textiles',
+      supplierName: item.supplierName || 'My Supplier',
     });
-    setAiDraft({ open: true, loading: false, text: res.text, copied: false });
+    setAiDraft({
+      open: true,
+      loading: false,
+      text: res.text,
+      copied: false,
+      productName: item.name,
+    });
   };
 
   // Save sales tagged by channel + WAT date (feeds the 8 PM daily summary email)
   const recordOrderLog = async ({ channel, customerName, items, totalAmount, note, source }) => {
+    const uid = clientUser?.uid;
+    if (!uid) return;
+
     const entry = {
-      clientId: clientUser?.uid || 'client-nzuridrip',
+      clientId: uid,
       brandName: portalBrand,
       channel: channel || 'WhatsApp',
       customerName: customerName || 'Walk-in Customer',
@@ -224,28 +567,30 @@ useEffect(() => {
       totalAmount: Number(totalAmount) || 0,
       note: note || '',
       source,
-      dateISO: new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Lagos' }),
+      dateISO: getTodayWATISO(),
       createdAt: new Date().toISOString(),
     };
-
-    try {
-      const existing = JSON.parse(localStorage.getItem('sf_order_logs') || '[]');
-      localStorage.setItem(
-        'sf_order_logs',
-        JSON.stringify([{ id: 'ord-' + Date.now(), ...entry }, ...existing])
-      );
-    } catch {}
 
     if (isFirebaseConfigured && db) {
       await addDoc(collection(db, 'order_logs'), {
         ...entry,
         serverCreatedAt: serverTimestamp(),
-      }).catch((err) => console.warn('Could not save order log:', err?.message || err));
+      });
+      return;
     }
+
+    const next = [{ id: 'ord-' + Date.now(), ...entry }, ...portalOrders];
+    setPortalOrders(next);
+    writeLocalList(`sv_orders_${uid}`, next);
   };
 
   // Handler for <PasteAndSyncBar /> confirmation
   const handleConfirmAiSale = async (sale) => {
+    if (portalItems.length === 0) {
+      showNotice('Add at least one product first so Paste & Sync can match your SKUs.', 'error');
+      return;
+    }
+
     const rawItems = Array.isArray(sale?.items) ? sale.items : [];
     const matched = [];
     const unmatched = [];
@@ -278,10 +623,10 @@ useEffect(() => {
     }
 
     if (matched.length === 0) {
-      setPortalNotice({
-        type: 'error',
-        text: 'No items matched your catalog SKUs. Check the SKU names or log the sale manually below.',
-      });
+      showNotice(
+        'No items matched your catalog SKUs. Check the SKU names or log the sale manually below.',
+        'error'
+      );
       return;
     }
 
@@ -291,67 +636,122 @@ useEffect(() => {
       return acc;
     }, {});
 
-    setPortalItems((prev) =>
-      prev.map((p) => (qtyById[p.id] ? { ...p, stock: Math.max(0, p.stock - qtyById[p.id]) } : p))
-    );
+    try {
+      await Promise.all(
+        Object.entries(qtyById).map(([productId, deductQty]) => {
+          const current = portalItems.find((p) => p.id === productId);
+          if (!current) return Promise.resolve();
+          return updateProductStock(productId, (Number(current.stock) || 0) - deductQty);
+        })
+      );
 
-    const totalQty = matched.reduce((sum, it) => sum + it.qty, 0);
-    const totalAmount = matched.reduce((sum, it) => sum + it.unitPrice * it.qty, 0);
+      const totalQty = matched.reduce((sum, it) => sum + it.qty, 0);
+      const totalAmount = matched.reduce((sum, it) => sum + it.unitPrice * it.qty, 0);
 
-    await recordOrderLog({
-      channel: sale?.channel || 'WhatsApp',
-      customerName: sale?.customerName || 'Walk-in Customer',
-      items: matched,
-      totalAmount,
-      note: sale?.note || '',
-      source: 'ai_paste_sync',
-    });
+      await recordOrderLog({
+        channel: sale?.channel || 'WhatsApp',
+        customerName: sale?.customerName || 'Walk-in Customer',
+        items: matched,
+        totalAmount,
+        note: sale?.note || '',
+        source: 'ai_paste_sync',
+      });
 
-    setPortalNotice({
-      type: 'success',
-      text: `Synced ${totalQty} unit${totalQty === 1 ? '' : 's'} from ${sale?.channel || 'WhatsApp'}${
-        unmatched.length ? ` (skipped unmatched: ${unmatched.join(', ')})` : ''
-      }.`,
-    });
+      showNotice(
+        `Synced ${totalQty} unit${totalQty === 1 ? '' : 's'} from ${sale?.channel || 'WhatsApp'}${
+          unmatched.length ? ` (skipped unmatched: ${unmatched.join(', ')})` : ''
+        }.`
+      );
+    } catch (err) {
+      showNotice(err?.message || 'Could not sync sale to Firestore.', 'error');
+    }
   };
 
   // Handler for the manual "-1" button on each product card
-  const handleLogManualSale = async (item, channel = 'WhatsApp') => {
-    setPortalItems((prev) =>
-      prev.map((p) => (p.id === item.id ? { ...p, stock: Math.max(0, p.stock - 1) } : p))
-    );
+  const handleLogManualSale = async (item) => {
+    if (busyProductId === item.id) return;
+    if ((Number(item.stock) || 0) <= 0) {
+      showNotice(`"${item.name}" is already at 0 stock. Restock first.`, 'error');
+      return;
+    }
 
-    await recordOrderLog({
-      channel,
-      customerName: 'Manual Log',
-      items: [
-        {
-          productId: item.id,
-          sku: item.sku,
-          name: item.name,
-          qty: 1,
-          unitPrice: Number(item.price) || 0,
-        },
-      ],
-      totalAmount: Number(item.price) || 0,
-      note: '',
-      source: 'manual_button',
-    });
-
-    setPortalNotice({
-      type: 'success',
-      text: `Logged 1× ${item.name} (${channel}).`,
-    });
+    const channel = selectedChannels[item.id] || 'WhatsApp';
+    setBusyProductId(item.id);
+    try {
+      await updateProductStock(item.id, (Number(item.stock) || 0) - 1);
+      await recordOrderLog({
+        channel,
+        customerName: 'Manual Log',
+        items: [
+          {
+            productId: item.id,
+            sku: item.sku,
+            name: item.name,
+            qty: 1,
+            unitPrice: Number(item.price) || 0,
+          },
+        ],
+        totalAmount: Number(item.price) || 0,
+        note: '',
+        source: 'manual_button',
+      });
+      showNotice(`Logged 1× ${item.name} (${channel}).`);
+    } catch (err) {
+      showNotice(err?.message || 'Could not log sale.', 'error');
+    } finally {
+      setBusyProductId(null);
+    }
   };
 
-  const filteredPortalItems = portalItems.filter((i) => portalWh === 'ALL' || i.warehouseId === portalWh);
+  const handleRestock = async (item, delta) => {
+    if (busyProductId === item.id) return;
+    setBusyProductId(item.id);
+    try {
+      await updateProductStock(item.id, (Number(item.stock) || 0) + delta);
+      showNotice(`Added +${delta} units to "${item.name}".`);
+    } catch (err) {
+      showNotice(err?.message || 'Could not update stock.', 'error');
+    } finally {
+      setBusyProductId(null);
+    }
+  };
+
+  // Filtered products & live workspace KPIs
+  const filteredPortalItems = useMemo(() => {
+    const q = portalSearch.trim().toLowerCase();
+    return portalItems.filter((item) => {
+      if (portalWh !== 'ALL' && item.warehouseId !== portalWh) return false;
+      if (q) {
+        return (
+          String(item.name || '').toLowerCase().includes(q) ||
+          String(item.sku || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [portalItems, portalWh, portalSearch]);
+
+  const workspaceStats = useMemo(() => {
+    const todayISO = getTodayWATISO();
+    const totalUnits = portalItems.reduce((sum, i) => sum + (Number(i.stock) || 0), 0);
+    const lowStockCount = portalItems.filter(
+      (i) => (Number(i.stock) || 0) <= (Number(i.threshold) || 5)
+    ).length;
+    const todaysRevenue = portalOrders
+      .filter((o) => o.dateISO === todayISO)
+      .reduce((sum, o) => sum + (Number(o.totalAmount) || 0), 0);
+    return { totalSkus: portalItems.length, totalUnits, lowStockCount, todaysRevenue };
+  }, [portalItems, portalOrders]);
+
+  const brandPrefix =
+    (portalBrand || 'STK').replace(/[^a-zA-Z0-9]/g, '').slice(0, 3).toUpperCase() || 'STK';
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
       {/* Top Navbar */}
       <header className="sticky top-0 z-40 backdrop-blur-md bg-slate-950/85 border-b border-slate-800/80">
         <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between">
-         <button onClick={() => setPage('home')} className="flex items-center gap-2.5 group">
+          <button onClick={() => setPage('home')} className="flex items-center gap-2.5 group">
             <div className="w-8 h-8 rounded-lg bg-emerald-500 flex items-center justify-center font-extrabold text-slate-950 text-sm group-hover:scale-105 transition">
               SV
             </div>
@@ -359,13 +759,22 @@ useEffect(() => {
           </button>
 
           <nav className="hidden md:flex items-center gap-6 text-sm text-slate-300">
-            <button onClick={() => setPage('home')} className={page === 'home' ? 'text-emerald-400 font-semibold' : 'hover:text-white transition'}>
+            <button
+              onClick={() => setPage('home')}
+              className={page === 'home' ? 'text-emerald-400 font-semibold' : 'hover:text-white transition'}
+            >
               Home
             </button>
-            <button onClick={() => setPage('register')} className={page === 'register' ? 'text-emerald-400 font-semibold' : 'hover:text-white transition'}>
+            <button
+              onClick={() => setPage('register')}
+              className={page === 'register' ? 'text-emerald-400 font-semibold' : 'hover:text-white transition'}
+            >
               Book Free Pilot
             </button>
-            <button onClick={() => setPage('portal')} className={page === 'portal' ? 'text-emerald-400 font-semibold' : 'hover:text-white transition'}>
+            <button
+              onClick={() => setPage('portal')}
+              className={page === 'portal' ? 'text-emerald-400 font-semibold' : 'hover:text-white transition'}
+            >
               {clientUser ? 'Client Portal' : 'Client Login'}
             </button>
           </nav>
@@ -393,7 +802,6 @@ useEffect(() => {
       {/* PAGE 1: ANIMATED PUBLIC STORYTELLING HOMEPAGE */}
       {page === 'home' && (
         <main className="relative overflow-hidden">
-          {/* Ambient glow */}
           <div className="pointer-events-none absolute top-0 left-1/2 -translate-x-1/2 w-[780px] h-[360px] bg-emerald-500/10 blur-[130px] rounded-full" />
 
           {/* Hero */}
@@ -404,11 +812,11 @@ useEffect(() => {
                 Built for Nigerian Multi-Channel Brands
               </div>
               <h1 className="text-4xl md:text-5xl font-extrabold text-white leading-tight">
-                Stop Overselling Between <span className="text-emerald-400">WhatsApp, Instagram</span> & Your Website.
+                Stop Overselling Between <span className="text-emerald-400">WhatsApp, Instagram</span> &amp; Your Website.
               </h1>
-             <p className="text-slate-400 text-base md:text-lg leading-relaxed">
-             Whether you sell via WhatsApp, Instagram DMs, bank transfers, Shopify, or a custom website, Stokva keeps every order synced to one live stock brain—with AI Paste &amp; Sync, low-stock supplier restock drafts, and done-for-you setup.
-           </p>
+              <p className="text-slate-400 text-base md:text-lg leading-relaxed">
+                Whether you sell via WhatsApp, Instagram DMs, bank transfers, Shopify, or a custom website, Stokva keeps every order synced to one live stock brain—with AI Paste &amp; Sync, low-stock supplier restock drafts, and done-for-you setup.
+              </p>
               <div className="flex flex-wrap gap-3">
                 <button
                   onClick={() => {
@@ -472,7 +880,7 @@ useEffect(() => {
             </div>
           </section>
 
-          {/* How It Works (Scroll Reveal) */}
+          {/* How It Works */}
           <section className="max-w-6xl mx-auto px-4 py-14 border-t border-slate-900">
             <Reveal>
               <div className="text-center max-w-2xl mx-auto mb-10">
@@ -514,7 +922,7 @@ useEffect(() => {
                 {
                   name: '14-Day Free Pilot',
                   price: '₦0',
-                  desc: 'Test SyncFlow risk-free with your real products.',
+                  desc: 'Test Stokva risk-free with your real products.',
                   features: ['Done-for-you setup of 20 SKUs', 'Live multi-channel dashboard', 'Zero commitment'],
                   highlight: false,
                 },
@@ -597,7 +1005,7 @@ useEffect(() => {
         </main>
       )}
 
-      {/* PAGE 2: REDESIGNED BOOKING PAGE WITH REAL INTERACTIVE CALENDAR */}
+      {/* PAGE 2: BOOKING PAGE WITH INTERACTIVE CALENDAR */}
       {page === 'register' && (
         <main className="max-w-5xl mx-auto px-4 py-12 animate-fade-in-up">
           {submitted ? (
@@ -622,7 +1030,6 @@ useEffect(() => {
                 </p>
               </div>
 
-              {/* Real Calendar Integration Buttons */}
               <div className="flex flex-wrap justify-center gap-3 pt-2">
                 <a
                   href={buildGoogleCalendarUrl({
@@ -654,7 +1061,7 @@ useEffect(() => {
                 </button>
                 <a
                   href={`https://wa.me/${import.meta.env.VITE_WHATSAPP_ADMIN_NUMBER || '2348000000000'}?text=${encodeURIComponent(
-                    `Hi SyncFlow! I just booked my ${selectedPlan} onboarding call for ${form.brandName} on ${form.callDateISO} at ${form.callTime}.`
+                    `Hi Stokva! I just booked my ${selectedPlan} onboarding call for ${form.brandName} on ${form.callDateISO} at ${form.callTime}.`
                   )}`}
                   target="_blank"
                   rel="noreferrer"
@@ -679,7 +1086,6 @@ useEffect(() => {
               </div>
 
               <form onSubmit={handleRegisterSubmit} className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                {/* Left Column: Polished Input Details */}
                 <div className="lg:col-span-7 p-6 md:p-7 rounded-3xl bg-slate-900/80 border border-slate-800 space-y-5">
                   <div className="border-b border-slate-800 pb-3">
                     <h2 className="text-lg font-bold text-white">1. Merchant Details</h2>
@@ -693,7 +1099,7 @@ useEffect(() => {
                         <Building2 className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
                         <input
                           required
-                          placeholder="e.g. NZURIDRIP"
+                          placeholder="e.g. Lagos Drip"
                           value={form.brandName}
                           onChange={(e) => setForm({ ...form, brandName: e.target.value })}
                           className="w-full bg-slate-950 border border-slate-800 focus:border-emerald-500 rounded-xl pl-10 pr-3.5 py-2.5 text-sm text-white outline-none transition"
@@ -798,14 +1204,13 @@ useEffect(() => {
                   </div>
                 </div>
 
-                {/* Right Column: Real Interactive Monthly Calendar */}
                 <div className="lg:col-span-5 p-6 md:p-7 rounded-3xl bg-slate-900/80 border border-slate-800 flex flex-col justify-between space-y-5">
                   <div>
                     <div className="border-b border-slate-800 pb-3 mb-5">
                       <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                        <Calendar className="w-5 h-5 text-emerald-400" /> 2. Select Date & Time
+                        <Calendar className="w-5 h-5 text-emerald-400" /> 2. Select Date &amp; Time
                       </h2>
-                      <p className="text-xs text-slate-400">Syncs directly with Google Calendar & .ICS</p>
+                      <p className="text-xs text-slate-400">Syncs directly with Google Calendar &amp; .ICS</p>
                     </div>
 
                     <BookingCalendar
@@ -820,7 +1225,7 @@ useEffect(() => {
                     type="submit"
                     className="w-full py-3.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm shadow-lg shadow-emerald-500/25 transition flex items-center justify-center gap-2"
                   >
-                    Confirm Pilot & Book Call <ArrowRight className="w-4 h-4" />
+                    Confirm Pilot &amp; Book Call <ArrowRight className="w-4 h-4" />
                   </button>
                 </div>
               </form>
@@ -829,9 +1234,13 @@ useEffect(() => {
         </main>
       )}
 
-      {/* PAGE 3: CLIENT PORTAL WITH REAL LOGIN GATE */}
+      {/* PAGE 3: ISOLATED CLIENT PORTAL */}
       {page === 'portal' &&
-        (!clientUser ? (
+        (!authReady ? (
+          <div className="min-h-[70vh] flex items-center justify-center">
+            <div className="text-sm text-slate-400 animate-pulse">Checking your session...</div>
+          </div>
+        ) : !clientUser ? (
           <AuthGate
             role="client"
             onAuthenticated={(user) => {
@@ -842,21 +1251,39 @@ useEffect(() => {
           />
         ) : (
           <main className="max-w-6xl mx-auto px-4 py-10 space-y-6 animate-fade-in-up">
+            {/* Portal Header */}
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
-                <span className="text-xs font-bold text-emerald-400 uppercase tracking-wider">
-                  Merchant Portal • {clientUser.email}
-                </span>
-                <h2 className="text-2xl font-extrabold text-white">{portalBrand}</h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-bold text-emerald-400 uppercase tracking-wider">
+                    Merchant Portal • {clientUser.email}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-900 border border-slate-700 text-slate-300">
+                    {clientUser.plan || '14-Day Free Pilot'}
+                  </span>
+                </div>
+                <h2 className="text-2xl font-extrabold text-white mt-0.5">{portalBrand}</h2>
               </div>
+
               <div className="flex flex-wrap gap-2">
+                {portalItems.length > 0 && (
+                  <button
+                    onClick={() =>
+                      exportToCSV(
+                        `${portalBrand.toLowerCase().replace(/\s+/g, '-')}-stock.csv`,
+                        filteredPortalItems
+                      )
+                    }
+                    className="px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <Download className="w-4 h-4" /> Export CSV
+                  </button>
+                )}
                 <button
-                  onClick={() =>
-                    exportToCSV(`${portalBrand.toLowerCase().replace(/\s+/g, '-')}-stock.csv`, filteredPortalItems)
-                  }
+                  onClick={() => setShowAddLocation(true)}
                   className="px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
                 >
-                  <Download className="w-4 h-4" /> Export CSV
+                  <Building2 className="w-4 h-4 text-emerald-400" /> + Location
                 </button>
                 <button
                   onClick={() => setShowAddProduct(true)}
@@ -870,6 +1297,32 @@ useEffect(() => {
                 >
                   <LogOut className="w-4 h-4" /> Sign Out
                 </button>
+              </div>
+            </div>
+
+            {/* Live KPI Strip */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+              <div className="p-4 rounded-2xl bg-slate-900/70 border border-slate-800">
+                <p className="text-[11px] text-slate-400 font-medium">Products (SKUs)</p>
+                <p className="text-2xl font-extrabold text-white mt-1">{workspaceStats.totalSkus}</p>
+              </div>
+              <div className="p-4 rounded-2xl bg-slate-900/70 border border-slate-800">
+                <p className="text-[11px] text-slate-400 font-medium">Units in Stock</p>
+                <p className="text-2xl font-extrabold text-emerald-400 mt-1">{workspaceStats.totalUnits}</p>
+              </div>
+              <div className="p-4 rounded-2xl bg-slate-900/70 border border-slate-800">
+                <p className="text-[11px] text-slate-400 font-medium">Low Stock Alerts</p>
+                <p className={`text-2xl font-extrabold mt-1 ${workspaceStats.lowStockCount > 0 ? 'text-rose-400' : 'text-white'}`}>
+                  {workspaceStats.lowStockCount}
+                </p>
+              </div>
+              <div className="p-4 rounded-2xl bg-slate-900/70 border border-slate-800">
+                <p className="text-[11px] text-slate-400 font-medium flex items-center gap-1">
+                  <TrendingUp className="w-3.5 h-3.5 text-emerald-400" /> Today&apos;s Sales (WAT)
+                </p>
+                <p className="text-2xl font-extrabold text-white mt-1">
+                  {formatNaira(workspaceStats.todaysRevenue)}
+                </p>
               </div>
             </div>
 
@@ -895,99 +1348,233 @@ useEffect(() => {
               onConfirmSale={handleConfirmAiSale}
             />
 
-            {/* Warehouse filter */}
-            <div className="flex flex-wrap gap-2">
-              <button
-                onClick={() => setPortalWh('ALL')}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition ${
-                  portalWh === 'ALL'
-                    ? 'bg-emerald-500 text-slate-950 border-emerald-500'
-                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-600'
-                }`}
-              >
-                All Locations
-              </button>
-              {portalWarehouses.map((w) => (
-                <button
-                  key={w.id}
-                  onClick={() => setPortalWh(w.id)}
-                  className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition ${
-                    portalWh === w.id
-                      ? 'bg-emerald-500 text-slate-950 border-emerald-500'
-                      : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-600'
-                  }`}
-                >
-                  {w.name}
-                </button>
-              ))}
-            </div>
-
-            {/* Product Cards */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {filteredPortalItems.map((item) => {
-                const isLow = item.stock <= item.threshold;
-                return (
-                  <div
-                    key={item.id}
-                    className="p-5 rounded-2xl bg-slate-900/70 border border-slate-800 hover:border-slate-700 transition space-y-4"
+            {/* Location Filters + Search */}
+            {portalItems.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    onClick={() => setPortalWh('ALL')}
+                    className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition ${
+                      portalWh === 'ALL'
+                        ? 'bg-emerald-500 text-slate-950 border-emerald-500'
+                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-600'
+                    }`}
                   >
-                    <div className="flex justify-between items-start gap-3">
-                      <div>
-                        <h3 className="font-bold text-white">{item.name}</h3>
-                        <p className="text-xs font-mono text-slate-400">
-                          {item.sku} • {formatNaira(item.price)}
-                        </p>
+                    All Locations
+                  </button>
+                  {portalWarehouses.map((w) => (
+                    <button
+                      key={w.id}
+                      onClick={() => setPortalWh(w.id)}
+                      className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition ${
+                        portalWh === w.id
+                          ? 'bg-emerald-500 text-slate-950 border-emerald-500'
+                          : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-600'
+                      }`}
+                    >
+                      {w.name}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative w-full sm:w-64">
+                  <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
+                  <input
+                    value={portalSearch}
+                    onChange={(e) => setPortalSearch(e.target.value)}
+                    placeholder="Search product or SKU..."
+                    className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-900 border border-slate-800 focus:border-emerald-500 text-xs text-white outline-none transition"
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Loading / Empty State / Product Cards */}
+            {workspaceLoading ? (
+              <div className="p-10 rounded-3xl bg-slate-900/60 border border-slate-800 text-center text-sm text-slate-400 animate-pulse">
+                Loading your live inventory...
+              </div>
+            ) : portalItems.length === 0 ? (
+              <div className="p-10 md:p-12 rounded-3xl bg-slate-900/70 border border-dashed border-slate-700 text-center space-y-4">
+                <div className="w-14 h-14 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 flex items-center justify-center mx-auto">
+                  <Package className="w-7 h-7" />
+                </div>
+                <div className="space-y-1.5 max-w-md mx-auto">
+                  <h3 className="text-lg font-bold text-white">Your inventory is empty and ready</h3>
+                  <p className="text-sm text-slate-400">
+                    Add your first product with its price, SKU, and current stock count. Once saved, you can paste WhatsApp or Instagram DMs above to deduct stock automatically.
+                  </p>
+                </div>
+                <div className="flex flex-wrap justify-center gap-3 pt-1">
+                  <button
+                    onClick={() => setShowAddProduct(true)}
+                    className="px-5 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-sm font-bold flex items-center gap-2 shadow-lg shadow-emerald-500/20 transition"
+                  >
+                    <Plus className="w-4 h-4" /> Add Your First Product
+                  </button>
+                  <button
+                    onClick={() => setShowAddLocation(true)}
+                    className="px-5 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-sm font-semibold flex items-center gap-2 transition"
+                  >
+                    <Building2 className="w-4 h-4 text-emerald-400" /> Add Store Location
+                  </button>
+                </div>
+              </div>
+            ) : filteredPortalItems.length === 0 ? (
+              <div className="p-8 rounded-2xl bg-slate-900/60 border border-slate-800 text-center space-y-2">
+                <p className="text-sm font-semibold text-white">No products match your filter.</p>
+                <button
+                  onClick={() => {
+                    setPortalWh('ALL');
+                    setPortalSearch('');
+                  }}
+                  className="text-xs font-semibold text-emerald-400 hover:underline"
+                >
+                  Clear filters
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {filteredPortalItems.map((item) => {
+                  const threshold = Number(item.threshold) || 5;
+                  const stock = Number(item.stock) || 0;
+                  const isLow = stock <= threshold;
+                  const isBusy = busyProductId === item.id;
+                  const whLabel = getWarehouseLabel(item.warehouseId, item.warehouseName);
+
+                  return (
+                    <div
+                      key={item.id}
+                      className="p-5 rounded-2xl bg-slate-900/70 border border-slate-800 hover:border-slate-700 transition space-y-4"
+                    >
+                      <div className="flex justify-between items-start gap-3">
+                        <div className="min-w-0">
+                          <h3 className="font-bold text-white truncate">{item.name}</h3>
+                          <p className="text-xs font-mono text-slate-400">
+                            {item.sku} • {formatNaira(item.price)}
+                            {whLabel ? ` • ${whLabel}` : ''}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span
+                            className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 ${
+                              isLow ? 'bg-rose-500/15 text-rose-400' : 'bg-emerald-500/15 text-emerald-400'
+                            }`}
+                          >
+                            {isLow && <AlertTriangle className="w-3.5 h-3.5" />}
+                            {stock} in stock
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteProduct(item)}
+                            disabled={isBusy}
+                            title="Delete product"
+                            className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 disabled:opacity-40 transition"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
-                      <span
-                        className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 ${
-                          isLow ? 'bg-rose-500/15 text-rose-400' : 'bg-emerald-500/15 text-emerald-400'
-                        }`}
-                      >
-                        {isLow && <AlertTriangle className="w-3.5 h-3.5" />}
-                        {item.stock} in stock
-                      </span>
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        onClick={() => handleLogManualSale(item, 'WhatsApp')}
-                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white transition"
-                      >
-                        Log WhatsApp Sale (-1)
-                      </button>
-                      <button
-                        onClick={() =>
-                          setPortalItems((prev) =>
-                            prev.map((p) => (p.id === item.id ? { ...p, stock: p.stock + 10 } : p))
-                          )
-                        }
-                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-emerald-300 transition"
-                      >
-                        +10 Restock
-                      </button>
-                      {isLow && (
-                        <button
-                          onClick={() => openPortalAi(item)}
-                          className="px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-xs font-semibold flex items-center gap-1 transition"
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          value={selectedChannels[item.id] || 'WhatsApp'}
+                          onChange={(e) =>
+                            setSelectedChannels((prev) => ({ ...prev, [item.id]: e.target.value }))
+                          }
+                          aria-label="Sale channel"
+                          className="bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 text-[11px] font-semibold text-slate-300 outline-none focus:border-emerald-500"
                         >
-                          <Sparkles className="w-3.5 h-3.5" /> AI Restock
+                          {SALE_CHANNELS.map((ch) => (
+                            <option key={ch} value={ch}>
+                              {ch}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          onClick={() => handleLogManualSale(item)}
+                          disabled={isBusy || stock <= 0}
+                          className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-semibold text-white transition"
+                        >
+                          Log Sale (-1)
                         </button>
-                      )}
+                        <button
+                          onClick={() => handleRestock(item, 1)}
+                          disabled={isBusy}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-semibold text-emerald-300 transition"
+                        >
+                          +1
+                        </button>
+                        <button
+                          onClick={() => handleRestock(item, 10)}
+                          disabled={isBusy}
+                          className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-semibold text-emerald-300 transition"
+                        >
+                          +10 Restock
+                        </button>
+                        {isLow && (
+                          <button
+                            onClick={() => openPortalAi(item)}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-xs font-semibold flex items-center gap-1 transition"
+                          >
+                            <Sparkles className="w-3.5 h-3.5" /> AI Restock
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Recent Synced Sales Feed */}
+            {portalOrders.length > 0 && (
+              <div className="p-5 rounded-2xl bg-slate-900/70 border border-slate-800 space-y-3">
+                <h3 className="font-bold text-white text-sm flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-emerald-400" /> Recent Synced Sales
+                </h3>
+                <div className="space-y-2">
+                  {portalOrders.slice(0, 6).map((ord) => {
+                    const summary = Array.isArray(ord.items)
+                      ? ord.items.map((it) => `${it.qty}× ${it.name}`).join(', ')
+                      : 'Order';
+                    return (
+                      <div
+                        key={ord.id}
+                        className="p-3 rounded-xl bg-slate-950 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-semibold text-white truncate">{summary}</p>
+                          <p className="text-slate-400">
+                            {ord.channel} • {ord.customerName || 'Walk-in'} •{' '}
+                            {formatTimeWAT(ord.createdAt)}
+                          </p>
+                        </div>
+                        <span className="font-bold text-emerald-400 shrink-0">
+                          {formatNaira(ord.totalAmount)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </main>
         ))}
 
-      {/* AI Draft Modal */}
+      {/* AI Supplier Restock Draft Modal */}
       {aiDraft.open && (
         <div className="fixed inset-0 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-4 animate-scale-in">
             <div className="flex justify-between items-center">
-              <h3 className="font-bold text-white flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-emerald-400" /> AI Supplier Message
-              </h3>
+              <div>
+                <h3 className="font-bold text-white flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-emerald-400" /> AI Supplier Message
+                </h3>
+                {aiDraft.productName && (
+                  <p className="text-[11px] text-slate-400 mt-0.5">{aiDraft.productName}</p>
+                )}
+              </div>
               <button onClick={() => setAiDraft({ ...aiDraft, open: false })}>
                 <X className="w-5 h-5 text-slate-400" />
               </button>
@@ -997,7 +1584,7 @@ useEffect(() => {
             ) : (
               <>
                 <textarea
-                  rows={4}
+                  rows={5}
                   value={aiDraft.text}
                   onChange={(e) => setAiDraft({ ...aiDraft, text: e.target.value })}
                   className="w-full rounded-xl bg-slate-950 border border-slate-800 p-3 text-sm text-slate-200"
@@ -1018,15 +1605,63 @@ useEffect(() => {
         </div>
       )}
 
+      {/* Add Store / Warehouse Location Modal */}
+      {showAddLocation && (
+        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <form
+            onSubmit={handleAddLocation}
+            className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-4 animate-scale-in"
+          >
+            <div className="flex justify-between items-center">
+              <h3 className="font-bold text-white flex items-center gap-2">
+                <Building2 className="w-4 h-4 text-emerald-400" /> Add Store / Warehouse Location
+              </h3>
+              <button type="button" onClick={() => setShowAddLocation(false)}>
+                <X className="w-5 h-5 text-slate-400" />
+              </button>
+            </div>
+            <div className="space-y-3">
+              <input
+                required
+                placeholder="Location Name (e.g. Lekki Store, Main Warehouse)"
+                value={newLocation.name}
+                onChange={(e) => setNewLocation({ ...newLocation, name: e.target.value })}
+                className="w-full bg-slate-950 border border-slate-800 focus:border-emerald-500 rounded-xl px-3.5 py-2.5 text-sm text-white outline-none transition"
+              />
+              <input
+                placeholder="Area / City (Optional, e.g. Lekki Phase 1, Lagos)"
+                value={newLocation.location}
+                onChange={(e) => setNewLocation({ ...newLocation, location: e.target.value })}
+                className="w-full bg-slate-950 border border-slate-800 focus:border-emerald-500 rounded-xl px-3.5 py-2.5 text-sm text-white outline-none transition"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAddLocation(false)}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-xs font-semibold text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingLocation}
+                className="px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs"
+              >
+                {savingLocation ? 'Saving...' : 'Save Location'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Professional Add / Save Product Modal */}
       <ProductModal
         open={showAddProduct}
         onClose={() => setShowAddProduct(false)}
-        warehouses={portalWarehouses}
-        brandPrefix={portalBrand.slice(0, 3).toUpperCase()}
-        onSave={(prod) => {
-          setPortalItems((prev) => [{ id: 'inv-' + Date.now(), clientId: 'client-nzuridrip', ...prod }, ...prev]);
-        }}
+        warehouses={modalWarehouses}
+        brandPrefix={brandPrefix}
+        onSave={handleAddProduct}
       />
     </div>
   );
